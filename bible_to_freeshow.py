@@ -8,17 +8,41 @@ Takes Bible references, pulls the ESV text from BibleGateway, and writes:
 
 Examples
 --------
-    python bible_to_freeshow.py "John 3:16-18" "Psalm 23" "1 Corinthians 13:4-7"
-    python bible_to_freeshow.py --file references.txt --out ./sermon
+    python bible_to_freeshow.py --file references.txt --out ./services
+    python bible_to_freeshow.py "John 3:16-18" "Psalm 23"      (undated)
     python bible_to_freeshow.py "Romans 8:28-39" --max-chars 220 --font-size 64
+
+Reference file format
+---------------------
+A date line starts each set of references; every reference goes on its own
+line. Blank lines and lines starting with # are ignored.
+
+    28-Nov                          <- no year: taken from the file name
+    Psalm 25:1-10 (6)               (yaag_2027.txt -> 2027) or --year; the year
+    Jeremiah 33:14-16               rolls over by itself after December
+    Luke 21:25-36
+
+    2-Jan
+    Psalm 119:97-104 (99)
+    Luke 2:40-52
+
+Full dates also work: 2026-12-13, 12/13/2026, "December 13, 2026", ...
+
+Lectionary notation is cleaned up before searching:
+  * "(6)" after a psalm is a refrain verse and is dropped
+  * other (parenthesized) verses are optional: dropped by default, kept with
+    --include-optional   e.g. "Luke 3:1-14 (15-20)" -> "Luke 3:1-14"
+  * half verses ("10a", "31b") become whole verses; "Philemon 1-21:" is fixed
+
+Output files are named  YYYY-MM-DD_NN_Reference  (NN = order within that date).
+Existing files are skipped, so an interrupted run can simply be started again.
 
 Install dependencies:
     pip install requests beautifulsoup4
 
 Notes
 -----
-* One reference per argument / per line in the file. Do not combine references
-  from different books in a single argument (use two arguments instead).
+* Do not combine references from different books on one line.
 * The ESV is copyrighted by Crossway. The required notice is added to every
   output file. Check Crossway's permissions page for your usage (limits apply).
 """
@@ -29,6 +53,7 @@ import re
 import sys
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 import requests
@@ -89,8 +114,8 @@ def fetch_passage(session, reference):
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
 
-    container = soup.select_one("div.passage-text")
-    if container is None:
+    containers = soup.select("div.passage-text")
+    if not containers:
         raise ValueError("no passage found (check the spelling of the reference)")
 
     canonical = reference
@@ -100,21 +125,25 @@ def fetch_passage(session, reference):
             canonical = clean(el.get_text())
             break
 
-    for el in container.select(STRIP_SELECTORS):
-        el.extract()
-    for br in container.find_all("br"):
-        br.replace_with(" ")
-    for el in container.select(".small-caps"):  # LORD in the ESV
-        el.replace_with(el.get_text().upper())
-
     verses = {}
-    for span in container.select("span.text"):
-        key = verse_key(span)
-        if key is None:
-            continue
-        text = clean(span.get_text())
-        if text:
-            verses.setdefault(key, []).append(text)
+    for container in containers:  # one per passage when a query has several ranges
+        for el in container.select(STRIP_SELECTORS):
+            el.extract()
+        for br in container.find_all("br"):
+            br.replace_with(" ")
+        for el in container.select(".small-caps"):  # LORD in the ESV
+            el.replace_with(el.get_text().upper())
+
+        local = {}
+        for span in container.select("span.text"):
+            key = verse_key(span)
+            if key is None:
+                continue
+            text = clean(span.get_text())
+            if text:
+                local.setdefault(key, []).append(text)
+        for key, parts in local.items():
+            verses.setdefault(key, parts)  # skip verses already seen (overlapping ranges)
 
     if not verses:
         raise ValueError("passage page contained no verses")
@@ -294,31 +323,210 @@ def build_text(name, slides, show_numbers, verse_per_line):
 # CLI
 # --------------------------------------------------------------------------- #
 def slugify(text):
-    return re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_") or "passage"
+    return re.sub(r"[^A-Za-z0-9-]+", "_", text).strip("_-") or "passage"
+
+
+# ---- dates ----------------------------------------------------------------
+MONTHS = {}
+for _i, _name in enumerate(
+    ("january", "february", "march", "april", "may", "june", "july",
+     "august", "september", "october", "november", "december"), 1):
+    MONTHS[_name] = MONTHS[_name[:3]] = _i
+MONTHS["sept"] = 9
+
+DATE_FORMATS = (
+    "%Y-%m-%d", "%Y/%m/%d", "%m/%d/%Y", "%m-%d-%Y", "%m/%d/%y",
+    "%B %d, %Y", "%b %d, %Y", "%B %d %Y", "%b %d %Y",
+    "%d %B %Y", "%d %b %Y", "%b. %d, %Y",
+)
+DAY_FIRST = re.compile(r"^(\d{1,2})(?:st|nd|rd|th)?[-/\s]+([A-Za-z]+)\.?$")
+MONTH_FIRST = re.compile(r"^([A-Za-z]+)\.?[-/\s]+(\d{1,2})(?:st|nd|rd|th)?$")
+LOOKS_NUMERIC_DATE = re.compile(r"^\d{1,4}[/.-]\d{1,2}([/.-]\d{1,4})?$")
+
+
+def parse_date(line):
+    """Classify a line.
+
+    Returns ('full', 'YYYY-MM-DD'), ('partial', month, day) for dates without a
+    year (e.g. '28-Nov'), or None if the line is not a date. Raises ValueError
+    for lines that look like a date but can't be read.
+    """
+    text = re.sub(r"\s+", " ", line.strip().rstrip(","))
+    for fmt in DATE_FORMATS:
+        try:
+            return ("full", datetime.strptime(text, fmt).strftime("%Y-%m-%d"))
+        except ValueError:
+            continue
+    m = DAY_FIRST.match(text)
+    if m:
+        day, word = int(m.group(1)), m.group(2)
+    else:
+        m = MONTH_FIRST.match(text)
+        word, day = (m.group(1), int(m.group(2))) if m else (None, None)
+    if word and word.lower() in MONTHS:
+        return ("partial", MONTHS[word.lower()], day)
+    if LOOKS_NUMERIC_DATE.match(text):
+        raise ValueError(f"unrecognized date: {line.strip()!r} (try YYYY-MM-DD)")
+    return None
+
+
+def parse_reference_lines(lines, source="input", start_year=None):
+    """Parse lines into [(date_or_None, reference), ...].
+
+    A date line starts a new set; following lines are its references. Dates
+    without a year start in start_year and roll over to the next year whenever
+    the dates wrap past December (e.g. 26-Dec followed by 2-Jan).
+    """
+    items, current_date, year, prev = [], None, start_year, None
+    for n, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            parsed = parse_date(line)
+            if parsed and parsed[0] == "full":
+                current_date = parsed[1]
+                year, month, day = map(int, current_date.split("-"))
+                prev = (month, day)
+            elif parsed:
+                _, month, day = parsed
+                if year is None:
+                    raise ValueError(
+                        f"date {line!r} has no year (use --year, or put the year in the file name)"
+                    )
+                if prev is not None and (month, day) < prev:
+                    year += 1
+                prev = (month, day)
+                current_date = datetime(year, month, day).strftime("%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError(f"{source}, line {n}: {exc}") from None
+        if not parsed:
+            items.append((current_date, line))
+    return items
+
+
+# ---- reference cleanup (lectionary notation) -------------------------------
+BOOK_REST = re.compile(r"^((?:[1-3]\s)?[A-Za-z][A-Za-z\s]*?)\s+(\d.*)$")
+PAREN = re.compile(r"\(([^)]*)\)")
+TOKEN_FIRST = re.compile(r"^(\d+):(\d+)(?:-(\d+))?$")
+TOKEN_NEXT = re.compile(r"^(\d+)(?:-(\d+))?$")
+
+
+def _antiphon_start(book, rest, groups):
+    """Start index of a psalm's trailing refrain marker like '(6)', else None.
+
+    Psalm refrains are not part of the reading. A single trailing group that
+    continues straight on from the base range, e.g. 'Psalm 66:1-7 (8-9)', is
+    optional verses instead.
+    """
+    if book.lower() not in ("psalm", "psalms") or not groups:
+        return None
+    last = groups[-1]
+    if rest[last.end():].strip():
+        return None
+    prefix = rest[:last.start()]
+    if len(groups) > 1 or ":" not in prefix:
+        return last.start()
+    first = re.match(r"\d+", last.group(1).strip())
+    if first and int(first.group()) == int(re.findall(r"\d+", prefix)[-1]) + 1:
+        return None
+    return last.start()
+
+
+def _merge_ranges(tokens):
+    """['3:1-14', '15-20'] -> '3:1-20'; None unless simple same-chapter ranges."""
+    m = TOKEN_FIRST.match(tokens[0])
+    if not m:
+        return None
+    chapter = m.group(1)
+    ranges = [(int(m.group(2)), int(m.group(3) or m.group(2)))]
+    for tok in tokens[1:]:
+        m = TOKEN_NEXT.match(tok)
+        if not m:
+            return None
+        ranges.append((int(m.group(1)), int(m.group(2) or m.group(1))))
+    merged = [ranges[0]]
+    for start, end in ranges[1:]:
+        if start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return chapter + ":" + ", ".join(
+        str(a) if a == b else f"{a}-{b}" for a, b in merged
+    )
+
+
+def clean_reference(ref, include_optional=False):
+    """Turn lectionary notation into a reference BibleGateway understands.
+
+    * "(6)" after a psalm            -> dropped (refrain verse)
+    * "(15-20)", "(1-14) 15-20"      -> optional verses: dropped, or kept as
+                                        plain verses when include_optional
+    * "31b", "10a"                   -> "31", "10" (BibleGateway has no half verses)
+    * "1-3a, 11-15", "12:1-6 12-20"  -> "1-3, 11-15", "12:1-6, 12-20"
+    * "18:1-5 19:9-18"               -> "18:1-5; 19:9-18"
+    * trailing ":" (e.g. "Philemon 1-21:") removed
+    """
+    ref = re.sub(r"\s+", " ", ref).strip()
+    m = BOOK_REST.match(ref)
+    if not m:
+        return ref
+    book, rest = m.groups()
+
+    antiphon = _antiphon_start(book, rest, list(PAREN.finditer(rest)))
+
+    def repl(mo):
+        if mo.start() == antiphon or not include_optional:
+            return " "
+        return f" {mo.group(1)} "
+
+    rest = PAREN.sub(repl, rest)
+    rest = re.sub(r"(?<=\d)[a-d](?![A-Za-z])", "", rest)   # 31b -> 31
+    rest = re.sub(r"(\d+):\s+(?=\d+:)", "", rest)           # dangling "18: " before "19:9"
+    rest = re.sub(r":\s+", ":", rest)                        # "2: 15-20" -> "2:15-20"
+    tokens = [t for t in re.split(r"[,;\s]+", rest.strip(" :;,")) if t]
+    if not tokens:
+        return book
+
+    groups = []
+    for tok in tokens:
+        if ":" in tok or not groups:
+            groups.append([tok])
+        else:
+            groups[-1].append(tok)
+    parts = [_merge_ranges(g) or ", ".join(g) for g in groups]
+    return f"{book} " + "; ".join(parts)
+
+
+def infer_year(path):
+    m = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", Path(path).stem)
+    return int(m.group(1)) if m else None
 
 
 def collect_references(args):
-    refs = list(args.references)
+    items = [(None, ref) for ref in args.references]
+    start_year = args.year
     if args.file:
-        for line in Path(args.file).read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line and not line.startswith("#"):
-                refs.append(line)
-    if not refs:
+        if start_year is None:
+            start_year = infer_year(args.file)
+            if start_year:
+                print(f"Using {start_year} as the year of the first date (from the file name; override with --year).")
+        text = Path(args.file).read_text(encoding="utf-8-sig")
+        items += parse_reference_lines(text.splitlines(), args.file, start_year)
+        print(f"Read {len(items) - len(args.references)} references from {args.file}")
+        print(f"First date: {items[0][0] if items else 'none'} First reference: {items[0][1] if items else 'none'}")
+        print(f"Last date: {items[-1][0] if items else 'none'} Last reference: {items[-1][1] if items else 'none'}")
+    if not items:
         if sys.stdin.isatty():
-            print("Enter references, one per line. Blank line to finish.")
-        for line in sys.stdin:
-            line = line.strip()
-            if not line:
-                break
-            refs.append(line)
-    return refs
+            print("Enter dates and references, one per line. Finish with Ctrl-D (Ctrl-Z, Enter on Windows).")
+        items += parse_reference_lines(sys.stdin.read().splitlines(), "stdin", start_year)
+    return items
 
 
 def main():
     p = argparse.ArgumentParser(description="Bible references -> FreeShow shows + text files (ESV via BibleGateway)")
     p.add_argument("references", nargs="*", help='e.g. "John 3:16-18" "Psalm 23"')
-    p.add_argument("-f", "--file", help="text file with one reference per line (# for comments)")
+    p.add_argument("-f", "--file", help="text file: a date line, then one reference per line, repeated for each set (# for comments)")
     p.add_argument("-o", "--out", default="output", help="output folder (default: ./output)")
     p.add_argument("--max-chars", type=int, default=180, help="approx. max characters per slide (default 180)")
     p.add_argument("--font-size", type=int, default=72, help="slide font size in px (default 72)")
@@ -326,10 +534,19 @@ def main():
     p.add_argument("--verse-per-line", action="store_true", help="put each verse on its own line")
     p.add_argument("--no-ref-line", action="store_true", help="omit the reference label on each slide")
     p.add_argument("--delay", type=float, default=2.0, help="seconds to wait between requests (default 2)")
+    p.add_argument("--year", type=int, help="year of the FIRST date in the file, for dates like 28-Nov "
+                   "(default: taken from the file name, e.g. yaag_2027.txt)")
+    p.add_argument("--include-optional", action="store_true",
+                   help="include optional verses written in parentheses, e.g. Luke 3:1-14 (15-20)")
+    p.add_argument("--overwrite", action="store_true",
+                   help="regenerate files that already exist (default: skip them, so a re-run resumes)")
     args = p.parse_args()
 
-    refs = collect_references(args)
-    if not refs:
+    try:
+        items = collect_references(args)
+    except (ValueError, OSError) as exc:
+        p.error(str(exc))
+    if not items:
         p.error("no references given")
 
     out = Path(args.out)
@@ -340,28 +557,50 @@ def main():
     session = requests.Session()
     session.headers.update({"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"})
 
-    failures = []
-    for i, ref in enumerate(refs):
-        if i:
+    failures, used_stems, seq, fetched = [], set(), {}, False
+    for date, raw_ref in items:
+        ref = clean_reference(raw_ref, args.include_optional)
+        label = f"{date} {ref}" if date else ref
+        if ref != raw_ref:
+            label += f"   [from: {raw_ref}]"
+
+        # Date, then the reading's position within that date (keeps service order), then the reference.
+        seq[date] = seq.get(date, 0) + 1
+        stem = "_".join([date, f"{seq[date]:02d}", slugify(ref)] if date else [slugify(ref)])
+        base, n = stem, 2
+        while stem in used_stems:  # same passage listed twice
+            stem, n = f"{base}_{n}", n + 1
+        used_stems.add(stem)
+
+        show_path, text_path = show_dir / f"{stem}.show", text_dir / f"{stem}.txt"
+        if show_path.exists() and text_path.exists() and not args.overwrite:
+            print(f"- {label}: already exists, skipped")
+            continue
+
+        if fetched:
             time.sleep(args.delay)
+        fetched = True
         try:
             canonical, verses = fetch_passage(session, ref)
+            # Use our own cleaned text for multi-range references; BibleGateway's
+            # display form for those can be awkward.
+            shown_ref = ref if re.search(r"[,;]", ref) else canonical
             slides = build_slides(
-                book_name(canonical), verses, args.max_chars, not args.no_verse_numbers
+                book_name(shown_ref), verses, args.max_chars, not args.no_verse_numbers
             )
-            stem = slugify(canonical)
+            title = f"{date} {shown_ref}" if date else shown_ref
 
-            show = build_show(canonical, slides, args)
-            with open(show_dir / f"{stem}.show", "w", encoding="utf-8") as fh:
+            show = build_show(title, slides, args)
+            with open(show_path, "w", encoding="utf-8") as fh:
                 json.dump(show, fh, ensure_ascii=False, indent=2)
 
-            text = build_text(canonical, slides, not args.no_verse_numbers, args.verse_per_line)
-            (text_dir / f"{stem}.txt").write_text(text, encoding="utf-8")
+            text = build_text(title, slides, not args.no_verse_numbers, args.verse_per_line)
+            text_path.write_text(text, encoding="utf-8")
 
-            print(f"\u2713 {canonical}: {len(verses)} verses -> {len(slides)} slides")
+            print(f"\u2713 {label}: {len(verses)} verses -> {len(slides)} slides ({stem})")
         except Exception as exc:  # keep going if one reference fails
-            failures.append(ref)
-            print(f"\u2717 {ref}: {exc}", file=sys.stderr)
+            failures.append(label)
+            print(f"\u2717 {label}: {exc}", file=sys.stderr)
 
     print(f"\nDone. Output in {out.resolve()}")
     if failures:
