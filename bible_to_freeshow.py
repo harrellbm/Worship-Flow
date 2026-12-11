@@ -10,7 +10,9 @@ Examples
 --------
     python bible_to_freeshow.py --file references.txt --out ./services
     python bible_to_freeshow.py "John 3:16-18" "Psalm 23"      (undated)
-    python bible_to_freeshow.py "Romans 8:28-39" --max-chars 220 --font-size 64
+    python bible_to_freeshow.py "John 3:16-18" --per-verse
+    python bible_to_freeshow.py "Romans 8:28-39" --max-chars 220 --font-size 120
+    python bible_to_freeshow.py                                 (interactive prompts)
 
 Reference file format
 ---------------------
@@ -71,6 +73,7 @@ USER_AGENT = (
     "Chrome/124.0 Safari/537.36"
 )
 GROUP_COLOR = "#5825f5"
+SHOW_CATEGORY = "Scripture"
 
 # Elements inside the passage container that are not scripture text.
 STRIP_SELECTORS = (
@@ -199,8 +202,21 @@ def format_reference(book, verse_keys):
     return f"{book} " + "; ".join(parts)
 
 
-def build_slides(book, verses, max_chars, show_numbers):
+def build_slides(book, verses, max_chars, show_numbers, per_verse=False):
     """Pack verses into slides. Returns [{'label': str, 'segments': [...]}]."""
+    if per_verse:
+        slides = []
+        for ch, v, text in verses:
+            num = str(v) if show_numbers else None
+            reserve = len(num) + 1 if num else 0
+            pieces = split_text(text, max(max_chars - reserve, 20))
+            for i, piece in enumerate(pieces):
+                seg = (ch, v, num if i == 0 else None, piece)
+                slides.append(
+                    {"label": format_reference(book, [(ch, v)]), "segments": [seg]}
+                )
+        return slides
+
     segments = []  # (chapter, verse, number_or_None, text)
     for ch, v, text in verses:
         num = str(v) if show_numbers else None
@@ -233,8 +249,8 @@ def new_id():
 
 
 def make_lines(segments, font_size, verse_per_line):
-    num_style = f"font-size:{round(font_size * 0.55)}px;vertical-align:super;"
-    txt_style = f"font-size:{font_size}px;"
+    num_style = f"font-size:{round(font_size * 0.55)}pt;vertical-align:super;"
+    txt_style = f"font-size:{font_size}pt;"
     groups = [[s] for s in segments] if verse_per_line else [segments]
     lines = []
     for group in groups:
@@ -251,6 +267,7 @@ def make_lines(segments, font_size, verse_per_line):
 def build_show(name, slides, args):
     now = int(time.time() * 1000)
     slide_defs, layout_slides = {}, []
+    ref_font_size = round(args.font_size * 0.6)
 
     for s in slides:
         items = [
@@ -271,7 +288,7 @@ def build_show(name, slides, args):
                             "text": [
                                 {
                                     "value": f"{s['label']} ({VERSION})",
-                                    "style": f"font-size:{round(args.font_size * 0.6)}px;",
+                                    "style": f"font-size:{ref_font_size}pt;",
                                 }
                             ],
                         }
@@ -293,7 +310,7 @@ def build_show(name, slides, args):
     layout_id = new_id()
     return {
         "name": name,
-        "category": None,
+        "category": SHOW_CATEGORY,
         "settings": {"activeLayout": layout_id, "template": None},
         "timestamps": {"created": now, "modified": now, "used": None},
         "meta": {"title": name, "copyright": ESV_COPYRIGHT},
@@ -320,7 +337,7 @@ def build_text(name, slides, show_numbers, verse_per_line):
 
 
 # --------------------------------------------------------------------------- #
-# CLI
+# CLI & interactive prompts
 # --------------------------------------------------------------------------- #
 def slugify(text):
     return re.sub(r"[^A-Za-z0-9-]+", "_", text).strip("_-") or "passage"
@@ -370,7 +387,18 @@ def parse_date(line):
     return None
 
 
-def parse_reference_lines(lines, source="input", start_year=None):
+def prompt_start_year(context_label):
+    """Ask the user for a starting 4-digit year when partial dates lack one."""
+    while True:
+        raw = input(
+            f"No year found for {context_label}. Enter the starting year (e.g. {datetime.now().year}): "
+        ).strip()
+        if re.fullmatch(r"(?:19|20)\d{2}", raw):
+            return int(raw)
+        print("Please enter a valid 4-digit year (e.g. 2026).")
+
+
+def parse_reference_lines(lines, source="input", start_year=None, interactive_year=False):
     """Parse lines into [(date_or_None, reference), ...].
 
     A date line starts a new set; following lines are its references. Dates
@@ -391,9 +419,12 @@ def parse_reference_lines(lines, source="input", start_year=None):
             elif parsed:
                 _, month, day = parsed
                 if year is None:
-                    raise ValueError(
-                        f"date {line!r} has no year (use --year, or put the year in the file name)"
-                    )
+                    if interactive_year and sys.stdin.isatty():
+                        year = prompt_start_year(f"{source} (date {line!r})")
+                    else:
+                        raise ValueError(
+                            f"date {line!r} has no year (use --year, or put the year in the file name)"
+                        )
                 if prev is not None and (month, day) < prev:
                     year += 1
                 prev = (month, day)
@@ -403,6 +434,71 @@ def parse_reference_lines(lines, source="input", start_year=None):
         if not parsed:
             items.append((current_date, line))
     return items
+
+
+def prompt_user_setup(args):
+    """Walk the user through required and optional inputs interactively."""
+    print("\n=== FreeShow Bible Slide Setup ===")
+
+    # 1. Slide granularity: passage chunks vs. individual verses
+    if not args.per_verse:
+        choice = input(
+            "Slide mode: [1] Passage slides (default) or [2] Individual verse per slide? [1/2]: "
+        ).strip()
+        if choice == "2":
+            args.per_verse = True
+            if args.max_chars == 180:
+                args.max_chars = 10000
+
+    # 2. References source: file or direct entry
+    if not args.file and not args.references:
+        src_choice = input(
+            "Reference source: [1] Type references now or [2] Load from a file? [1/2]: "
+        ).strip()
+        if src_choice == "2":
+            while True:
+                file_path = input("Enter path to reference file: ").strip().strip('"').strip("'")
+                if file_path and Path(file_path).is_file():
+                    args.file = file_path
+                    break
+                print("File not found. Please enter a valid file path.")
+        else:
+            date_input = input(
+                "Optional service/set date (e.g. 2026-12-13 or 13-Dec, or press Enter for undated): "
+            ).strip()
+            active_date = None
+            if date_input:
+                parsed_d = parse_date(date_input)
+                if parsed_d is None:
+                    raise ValueError(f"Could not parse date {date_input!r} (try YYYY-MM-DD or 13-Dec).")
+                if parsed_d[0] == "full":
+                    active_date = parsed_d[1]
+                else:
+                    _, month, day = parsed_d
+                    yr = args.year or prompt_start_year(f"date {date_input!r}")
+                    active_date = datetime(yr, month, day).strftime("%Y-%m-%d")
+
+            print("Enter Bible references one per line (blank line when finished):")
+            entered = []
+            while True:
+                ref_line = input("  Reference: ").strip()
+                if not ref_line:
+                    break
+                entered.append((active_date, ref_line))
+            args._prompted_items = entered
+
+    # 3. Output folder & font size confirmation
+    out_input = input(f"Output folder [{args.out}]: ").strip().strip('"').strip("'")
+    if out_input:
+        args.out = out_input
+
+    fs_input = input(f"Font size in pt [{args.font_size}]: ").strip()
+    if fs_input:
+        if not fs_input.isdigit() or int(fs_input) <= 0:
+            raise ValueError("Font size must be a positive integer.")
+        args.font_size = int(fs_input)
+
+    print("==================================\n")
 
 
 # ---- reference cleanup (lectionary notation) -------------------------------
@@ -504,7 +600,8 @@ def infer_year(path):
 
 
 def collect_references(args):
-    items = [(None, ref) for ref in args.references]
+    items = list(getattr(args, "_prompted_items", []))
+    items += [(None, ref) for ref in args.references]
     start_year = args.year
     if args.file:
         if start_year is None:
@@ -512,13 +609,14 @@ def collect_references(args):
             if start_year:
                 print(f"Using {start_year} as the year of the first date (from the file name; override with --year).")
         text = Path(args.file).read_text(encoding="utf-8-sig")
-        items += parse_reference_lines(text.splitlines(), args.file, start_year)
-        print(f"Read {len(items) - len(args.references)} references from {args.file}")
+        before = len(items)
+        items += parse_reference_lines(
+            text.splitlines(), args.file, start_year, interactive_year=True
+        )
+        print(f"Read {len(items) - before} references from {args.file}")
         print(f"First date: {items[0][0] if items else 'none'} First reference: {items[0][1] if items else 'none'}")
         print(f"Last date: {items[-1][0] if items else 'none'} Last reference: {items[-1][1] if items else 'none'}")
-    if not items:
-        if sys.stdin.isatty():
-            print("Enter dates and references, one per line. Finish with Ctrl-D (Ctrl-Z, Enter on Windows).")
+    if not items and not sys.stdin.isatty():
         items += parse_reference_lines(sys.stdin.read().splitlines(), "stdin", start_year)
     return items
 
@@ -529,8 +627,9 @@ def main():
     p.add_argument("-f", "--file", help="text file: a date line, then one reference per line, repeated for each set (# for comments)")
     p.add_argument("-o", "--out", default="output", help="output folder (default: ./output)")
     p.add_argument("--max-chars", type=int, default=180, help="approx. max characters per slide (default 180)")
-    p.add_argument("--font-size", type=int, default=72, help="slide font size in px (default 72)")
-    p.add_argument("--no-verse-numbers", action="store_true", help="omit verse numbers")
+    p.add_argument("--font-size", type=int, default=120, help="slide font size in pt (default 120)")
+    p.add_argument("--per-verse", action="store_true", help="create an individual slide for each verse")
+    p.add_argument("--verse-numbers", action="store_true", help="include verse numbers (omitted by default)")
     p.add_argument("--verse-per-line", action="store_true", help="put each verse on its own line")
     p.add_argument("--no-ref-line", action="store_true", help="omit the reference label on each slide")
     p.add_argument("--delay", type=float, default=2.0, help="seconds to wait between requests (default 2)")
@@ -543,6 +642,8 @@ def main():
     args = p.parse_args()
 
     try:
+        if sys.stdin.isatty() and not args.file and not args.references:
+            prompt_user_setup(args)
         items = collect_references(args)
     except (ValueError, OSError) as exc:
         p.error(str(exc))
@@ -586,7 +687,11 @@ def main():
             # display form for those can be awkward.
             shown_ref = ref if re.search(r"[,;]", ref) else canonical
             slides = build_slides(
-                book_name(shown_ref), verses, args.max_chars, not args.no_verse_numbers
+                book_name(shown_ref),
+                verses,
+                args.max_chars,
+                args.verse_numbers,
+                per_verse=args.per_verse,
             )
             title = f"{date} {shown_ref}" if date else shown_ref
 
@@ -594,7 +699,7 @@ def main():
             with open(show_path, "w", encoding="utf-8") as fh:
                 json.dump(show, fh, ensure_ascii=False, indent=2)
 
-            text = build_text(title, slides, not args.no_verse_numbers, args.verse_per_line)
+            text = build_text(title, slides, args.verse_numbers, args.verse_per_line)
             text_path.write_text(text, encoding="utf-8")
 
             print(f"\u2713 {label}: {len(verses)} verses -> {len(slides)} slides ({stem})")
