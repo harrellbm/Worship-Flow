@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 Scrape the Lutheran lectionary (YAAG.org) for a given year and write each
-date followed by its verse references to a plain text file.
+date and service/festival title followed by its verse references to a plain
+text file.
 
 Usage:
     python yaag_scraper.py 2026
@@ -45,11 +46,13 @@ def fix_stray_parens(text: str) -> str:
     parentheses such as 'Luke 2:(1-14) 15-20' are left alone.
     """
     while text.count(")") > text.count("("):
+        # Find the last occurrence of a ')' followed by whitespace and a digit, which
         matches = list(re.finditer(r"\s*\)\s+(?=\d)", text))
         if not matches:
             break
         m = matches[-1]
-        text = text[: m.start()] + ", " + text[m.end():]
+        # Replace the last match with a comma, leaving the rest of the text unchanged.
+        text = text[: m.start()] + ", " + text[m.end() :]
     return text
 
 
@@ -76,11 +79,20 @@ def cell_lines(cell) -> list[str]:
     return [c for c in (clean(line) for line in raw.splitlines()) if c]
 
 
+def format_heading(date: str, title: str) -> str:
+    """Combine date and service/festival title cleanly."""
+    if date and title:
+        return f"{date} - {title}"
+    return date or title
+
+
 def parse_readings(html: str) -> list[tuple[str, list[str]]]:
-    """Return a list of (date, [verse references]) in page order."""
+    """Return a list of (date_and_title, [verse references]) in page order."""
     soup = BeautifulSoup(html, "html.parser")
 
     groups: list[tuple[str, list[str]]] = []
+    current_date: str = ""
+    current_title: str = ""
     current_refs: list[str] | None = None
 
     for row in soup.find_all("tr"):
@@ -89,20 +101,28 @@ def parse_readings(html: str) -> list[tuple[str, list[str]]]:
             continue  # not a lectionary data row
 
         date = clean(cells[DATE_COL].get_text(" "))
-        if date.upper() == "DATE":
+        title = " / ".join(cell_lines(cells[FESTIVAL_COL]))
+
+        if date.upper() == "DATE" or title.upper() in {"SUNDAY/FESTIVAL", "FESTIVAL"}:
             continue  # header row
 
         if date:
-            # A new date starts a new set
+            # A new date starts a new reading group
+            current_date = date
+            current_title = title
             current_refs = []
-            groups.append((date, current_refs))
+            groups.append((format_heading(current_date, current_title), current_refs))
+        elif title and title != current_title and current_date:
+            # A distinct service title on the same date (e.g., another Christmas service)
+            current_title = title
+            current_refs = []
+            groups.append((format_heading(current_date, current_title), current_refs))
 
         if current_refs is None:
             continue  # readings before any date (shouldn't happen)
 
-        # A row with a blank date belongs to the previous date: either another
-        # service on the same day (e.g. Christmas Midnight) or extra/alternate
-        # readings continued on a following line.
+        # A row with a blank date (and same/blank title) belongs to the current
+        # service: extra/alternate readings continued on a following line.
         for col in READING_COLS:
             for ref in cell_lines(cells[col]):
                 if ref not in current_refs:
@@ -113,16 +133,16 @@ def parse_readings(html: str) -> list[tuple[str, list[str]]]:
 
 def write_output(groups: list[tuple[str, list[str]]], path: str) -> None:
     with open(path, "w", encoding="utf-8") as f:
-        for i, (date, refs) in enumerate(groups):
+        for i, (heading, refs) in enumerate(groups):
             if i:
                 f.write("\n")
-            f.write(f"{date}\n")
+            f.write(f"{heading}\n")
             for ref in refs:
                 f.write(f"{ref}\n")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Scrape YAAG.org readings by date.")
+    parser = argparse.ArgumentParser(description="Scrape YAAG.org readings by date and service.")
     parser.add_argument("year", type=int, help="First year of the church-year pair, e.g. 2026")
     parser.add_argument("-o", "--output", help="Output text file (default: yaag_<year>.txt)")
     args = parser.parse_args()
@@ -141,7 +161,7 @@ def main() -> int:
         return 1
 
     write_output(groups, output)
-    print(f"Wrote {len(groups)} dates to {output}")
+    print(f"Wrote {len(groups)} entries to {output}")
     return 0
 
 
