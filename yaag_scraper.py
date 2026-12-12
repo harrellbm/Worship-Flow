@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 Scrape the Lutheran lectionary (YAAG.org) for a given year and write a TSV file
-with columns: date, day of week, service, psalm, old testament reading,
-new testament reading, gospel.
+with columns: date, day of week, season, color, service, psalm,
+old testament reading, new testament reading, gospel.
 
 Usage:
     python yaag_scraper.py 2026
@@ -25,6 +25,7 @@ BASE_URL = "https://yaag.org/"
 
 # Column order on the site's table:
 # 0 SEASON | 1 DATE | 2 SUNDAY/FESTIVAL | 3 PSALM | 4 1st READING | 5 2nd READING | 6 GOSPEL
+SEASON_COL = 0
 DATE_COL = 1
 FESTIVAL_COL = 2
 PSALM_COL = 3
@@ -35,6 +36,8 @@ GOSPEL_COL = 6
 COLUMNS = [
     "date",
     "day of week",
+    "season",
+    "color",
     "service",
     "psalm",
     "old testament reading",
@@ -57,8 +60,6 @@ MONTH_TO_NUM = {
     "dec": 12, "december": 12,
 }
 
-NEXT_YEAR_MONTH_NUMS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
-
 NON_SUNDAY_LABELS = {
     0: "Mon",
     1: "Tue",
@@ -66,6 +67,15 @@ NON_SUNDAY_LABELS = {
     3: "Thur",
     4: "Fri",
     5: "Sat",
+}
+
+SEASON_COLORS = {
+    "advent": "Blue",
+    "christmas": "White",
+    "epiphany": "Green",
+    "lent": "Purple",
+    "easter": "White",
+    "pentecost": "Green",
 }
 
 
@@ -105,16 +115,10 @@ def clean(text: str) -> str:
     return text
 
 
-def format_date(date_str: str, church_year: int) -> str:
-    """Convert a date string into mm-dd-yyyy using the church year."""
-    if not date_str:
-        return date_str
+def parse_month_day(date_str: str) -> tuple[int, int, str | None] | None:
+    """Extract (month, day, explicit_year_or_none) from a date string."""
+    stripped = re.sub(r"\([A-Za-z]{2,4}\)", "", date_str).strip()
 
-    stripped = date_str.strip()
-    if re.fullmatch(r"\d{2}-\d{2}-\d{4}", stripped):
-        return stripped
-
-    # Match "<Day>-<Month>" (e.g. "1-Dec", "29-Nov") or "<Month> <Day>" (e.g. "Nov 29")
     day_first = re.search(
         r"\b(\d{1,2})[-/\s]+([A-Za-z]+)(?:[-/\s,]+(\d{4}))?\b",
         stripped,
@@ -124,38 +128,57 @@ def format_date(date_str: str, church_year: int) -> str:
         stripped,
     )
 
-    day: int | None = None
-    month: int | None = None
-    explicit_year: str | None = None
-
     if day_first and MONTH_TO_NUM.get(day_first.group(2).lower()):
         day = int(day_first.group(1))
-        month = MONTH_TO_NUM.get(day_first.group(2).lower())
+        month = MONTH_TO_NUM[day_first.group(2).lower()]
         explicit_year = day_first.group(3)
-    elif month_first and MONTH_TO_NUM.get(month_first.group(1).lower()):
-        month = MONTH_TO_NUM.get(month_first.group(1).lower())
+        if 1 <= day <= 31:
+            return month, day, explicit_year
+
+    if month_first and MONTH_TO_NUM.get(month_first.group(1).lower()):
+        month = MONTH_TO_NUM[month_first.group(1).lower()]
         day = int(month_first.group(2))
         explicit_year = month_first.group(3)
+        if 1 <= day <= 31:
+            return month, day, explicit_year
 
-    if month and day is not None and 1 <= day <= 31:
+    return None
+
+
+def format_date(
+    date_str: str,
+    calendar_year: int,
+    prev_md: tuple[int, int] | None,
+) -> tuple[str, int, tuple[int, int] | None]:
+    """
+    Convert a date string into mm-dd-yyyy while advancing calendar_year
+    whenever the chronological (month, day) wraps forward into a new calendar year.
+    """
+    if not date_str:
+        return date_str, calendar_year, prev_md
+
+    stripped = re.sub(r"\([A-Za-z]{2,4}\)", "", date_str).strip()
+    if re.fullmatch(r"\d{2}-\d{2}-\d{4}", stripped):
+        parts = stripped.split("-")
+        md = (int(parts[0]), int(parts[1]))
+        return stripped, int(parts[2]), md
+
+    parsed = parse_month_day(stripped)
+    if parsed:
+        month, day, explicit_year = parsed
+        md = (month, day)
         if explicit_year:
             year = int(explicit_year)
-        elif month in NEXT_YEAR_MONTH_NUMS:
-            year = church_year + 1
+            calendar_year = year
         else:
-            year = church_year
-        return f"{month:02d}-{day:02d}-{year:04d}"
+            if prev_md is not None and md < prev_md:
+                calendar_year += 1
+            year = calendar_year
+        return f"{month:02d}-{day:02d}-{year:04d}", calendar_year, md
 
-    # Fallback if the date string is a non-standard label or range
-    month_match = re.search(r"\b([A-Za-z]+)\b", stripped)
-    fallback_year = church_year
-    if month_match:
-        m_num = MONTH_TO_NUM.get(month_match.group(1).lower())
-        if m_num in NEXT_YEAR_MONTH_NUMS:
-            fallback_year = church_year + 1
     if re.search(r"\b\d{4}\s*$", stripped):
-        return stripped
-    return f"{stripped}, {fallback_year}"
+        return stripped, calendar_year, prev_md
+    return f"{stripped}, {calendar_year}", calendar_year, prev_md
 
 
 def format_day_of_week(mm_dd_yyyy: str) -> str:
@@ -174,6 +197,44 @@ def format_day_of_week(mm_dd_yyyy: str) -> str:
         sunday_num = (day - 1) // 7 + 1
         return f"{sunday_num} Sun"
     return NON_SUNDAY_LABELS[weekday]
+
+
+def format_color(season: str, service: str) -> str:
+    """Return the liturgical color for a season/service."""
+    s_lower = season.strip().lower()
+    t_lower = service.strip().lower()
+
+    # Specific day/festival overrides
+    if "good friday" in t_lower or "ash wednesday" in t_lower:
+        return "Black"
+    if "maundy thursday" in t_lower:
+        return "White"
+    if "holy trinity" in t_lower or "trinity sunday" in t_lower:
+        return "White"
+    if "reformation" in t_lower:
+        return "Red"
+    if "day of pentecost" in t_lower or t_lower == "pentecost" or (
+        "pentecost" in t_lower and "after pentecost" not in t_lower
+    ):
+        return "Red"
+    if "after pentecost" in t_lower:
+        if "all saints" in t_lower:
+            return "White"
+        return "Green"
+    if (
+        "the epiphany" in t_lower
+        or "baptism of our lord" in t_lower
+        or "transfiguration" in t_lower
+    ):
+        return "White"
+    if "all saints" in t_lower:
+        return "White"
+
+    for key, color in SEASON_COLORS.items():
+        if key in s_lower:
+            return color
+
+    return ""
 
 
 def cell_lines(cell) -> list[str]:
@@ -201,28 +262,39 @@ def parse_readings(html: str, church_year: int) -> list[dict[str, str]]:
 
     records: list[dict[str, list[str] | str]] = []
     current_record: dict[str, list[str] | str] | None = None
+    current_season: str = ""
     current_date: str = ""
     current_dow: str = ""
     current_title: str = ""
+    calendar_year: int = church_year
+    prev_md: tuple[int, int] | None = None
 
     for row in soup.find_all("tr"):
         cells = row.find_all(["td", "th"], recursive=False)
         if len(cells) < 7:
             continue  # not a lectionary data row
 
+        raw_season = clean(cells[SEASON_COL].get_text(" "))
         raw_date = clean(cells[DATE_COL].get_text(" "))
         title = " / ".join(cell_lines(cells[FESTIVAL_COL]))
 
         if raw_date.upper() == "DATE" or title.upper() in {"SUNDAY/FESTIVAL", "FESTIVAL"}:
             continue  # header row
 
+        if raw_season:
+            current_season = raw_season
+
         if raw_date:
-            current_date = format_date(raw_date, church_year)
+            current_date, calendar_year, prev_md = format_date(
+                raw_date, calendar_year, prev_md
+            )
             current_dow = format_day_of_week(current_date)
             current_title = title
             current_record = {
                 "date": current_date,
                 "day of week": current_dow,
+                "season": current_season,
+                "color": format_color(current_season, current_title),
                 "service": current_title,
                 "psalm": [],
                 "old testament reading": [],
@@ -235,6 +307,8 @@ def parse_readings(html: str, church_year: int) -> list[dict[str, str]]:
             current_record = {
                 "date": current_date,
                 "day of week": current_dow,
+                "season": current_season,
+                "color": format_color(current_season, current_title),
                 "service": current_title,
                 "psalm": [],
                 "old testament reading": [],
@@ -257,6 +331,8 @@ def parse_readings(html: str, church_year: int) -> list[dict[str, str]]:
             {
                 "date": str(rec["date"]),
                 "day of week": str(rec["day of week"]),
+                "season": str(rec["season"]),
+                "color": str(rec["color"]),
                 "service": str(rec["service"]),
                 "psalm": " / ".join(rec["psalm"]),  # type: ignore[arg-type]
                 "old testament reading": " / ".join(rec["old testament reading"]),  # type: ignore[arg-type]
