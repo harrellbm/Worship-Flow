@@ -62,6 +62,7 @@
   - r for spelled out reader notation
   - a for spelled out all notation
   - rs for spelled out general response
+  - e for spelled out elder notation
   */
   if PorC == "p" {
     par(hanging-indent: 1.6em,
@@ -81,16 +82,16 @@
     )
     v(-0.5em)
   } else if PorC == "pa" {
-    par(hanging-indent: 3.7em,
-      text(weight:"regular", size: 1.3em, sym.PP) + h(-0.15em) +
-      text(weight:"regular", size: 1em, "astor:  ") + 
+    par(hanging-indent: 4.4em,
+      text(weight:"regular", size: 1.3em, sym.PP) + 
+      text(weight:"regular", size: 1em, "astor:") + h(0.5em) +
       text(weight:"regular", size: 1em, body) 
     )
     v(-0.5em)
   } else if PorC == "pe" {
-    par(hanging-indent: 1.6em,
+    par(hanging-indent: 4.6em,
       text(weight:"bold", size: 1.3em, sym.Rho) + 
-      text(weight:"bold", size: 1em, "eople:  ") + 
+      text(weight:"bold", size: 1em, "eople:") + h(0.4em) +
       text(weight:"bold", style: "normal", size: 1em, body)
     )
   } else if PorC == "le" {
@@ -101,9 +102,9 @@
     )
     v(-0.5em)
   } else if PorC == "r" {
-    par(hanging-indent: 3.8em,
+    par(hanging-indent: 1.6em,
       text(weight:"regular", size: 1.3em, sym.RR) +
-      text(weight:"regular", size: 1em, "eader: ") + 
+      text(weight:"regular", size: 1em, "eader:  ") + 
       text(weight:"regular", style: "normal", size: 1em, body) 
     )
     v(-0.5em)
@@ -119,6 +120,12 @@
       text(weight:"bold", size: 1.6em, sym.Re) +
       text(weight:"bold", size: 1em, "esponse:  ") + 
       text(weight:"bold", style: "normal", size: 1em, body) 
+    )
+  }  else if PorC == "e" {
+    par(hanging-indent: 3.6em,
+      text(weight:"regular", size: 1.4em, sym.Epsilon) +
+      text(weight:"regular", size: 1em, "lder:  ") + 
+      text(weight:"regular", style: "normal", size: 1em, body) 
     )
   }
 }
@@ -244,7 +251,6 @@
   standSpace(space: space)
 }
 
-
 #let reading(body, type: "General", intro: true, resp: true, leader: "l", people: "c", pageBk:true) = {
   for value in body.fields() {
     let flat = value.flatten()
@@ -253,8 +259,10 @@
     //Main Title
     let title 
     for value in flat.slice(2,8) {
-      if value != [English Standard Version] {
-        title += value
+      if value != [] {
+        if value != [English Standard Version] {
+          title += value
+        }
       }
     }
     grid( columns: 2, gutter: 2fr,
@@ -266,6 +274,7 @@
         // Reverse the string and then find where the space between the book title and chapeter number is. This changes with how many digets there are in a chapter number. Use it to set the ending point for slicing out the book title and chapter number
         let chapEnd = value.fields().text.rev()
         let digNum = chapEnd.position(" ")
+
         if type == "Psalm" {
           PnC(leader)[
             The #type reading comes from the #addOrdEnding(chapter: value.fields().text.slice(-digNum)) Psalm
@@ -314,39 +323,74 @@
 
     if (intro == true) {
       //Main Title
-      let title 
-      for value in flat.slice(2,5) {
-        set text(red)
-        title += value
-      }
-      grid( columns: 2, gutter: 2fr,
-        [#text(size: 1.1em, style: "normal", weight: "bold")[#upper[#type Reading]]],
-        [#text(size: 1em,style: "italic", weight: "regular")[#title]]
-      )
-
-      //Opening Line
-      for value in flat.slice(2,3) {
-        // Reverse the string and then find where the space between the book title and chapeter number is. This changes with how many digets there are in a chapter number. Use it to set the ending point for slicing out the book title and chapter number
-        let chapEnd = value.fields().text.rev()
-        let digNum = chapEnd.position(" ")
-
-        PnC(leader)[
-          The #type according to St.     #value.fields().text.slice(0,-digNum) the #addOrdEnding(chapter: value.fields().text.slice(-digNum)) chapter.
-        ]
-        PnC(people)[Glory to You, O Lord.]
-      }
-      v(0.1em)
-    
-      //Main Text
-      for value in flat.slice(6) {
+      let ref 
+      for value in flat.slice(2,8) {
         if value != [] {
           if value != [English Standard Version]{
-            value
+            ref += value
           }
         }
-      } 
+      }
+      let title = type
+      if (type == "Psalm") {
+        // Keep it Gospel reading if we are doing a Psalm based Gospel
+        title = "Gospel"
+      }
+      grid( columns: 2, gutter: 2fr,
+        [#text(size: 1.1em, style: "normal", weight: "bold")[#upper[#title Reading]]],
+        [#text(size: 1em,style: "italic", weight: "regular")[#ref]]
+      )
+
+      if (type == "Gospel" or type == "Holy Gospel") {
+      // Used if doing a normal gospel and want to intoduction
+        //Opening Line
+        for value in flat.slice(2,3) {
+          // Reverse the string and then find where the space between the book title and chapeter number is. This changes with how many digets there are in a chapter number. Use it to set the ending point for slicing out the book title and chapter number
+          let chapEnd = value.fields().text.rev()
+          let digNum = chapEnd.position(" ")
+
+          PnC(leader)[
+            The #type according to St.     #value.fields().text.slice(0,-digNum) the #addOrdEnding(chapter: value.fields().text.slice(-digNum)) chapter.
+            ]
+          PnC(people)[Glory to You, O Lord.]
+        }
+        v(0.1em)
+    
+        //Main Text
+        for value in flat.slice(7) {
+          if value != [] {
+            if value != [English Standard Version]{
+              value
+            }
+          }
+        } 
+      } else if (type =="Psalm"){
+      //Opening Line for Psalm gospel reading
+        for value in flat.slice(2,3) {
+          // Reverse the string and then find where the space between the book title and chapeter number is. This changes with how many digets there are in a chapter number. Use it to set the ending point for slicing out the book title and chapter number
+          let chapEnd = value.fields().text.rev()
+          let digNum = chapEnd.position(" ")
+
+          PnC(leader)[
+            The #title according to the      #addOrdEnding(chapter: value.fields().text.slice(-digNum)) 
+            #value.fields().text.slice(0,-digNum).
+            ]
+          PnC(people)[Glory to You, O Lord.]
+        }
+        v(0.1em)
+    
+        //Main Text
+        for value in flat.slice(7) {
+          if value != [] {
+            if value != [English Standard Version]{
+              value
+            }
+          }
+        } 
+     } 
     } else {
-      //Main Text
+      // No spoken introduction
+      // Main Text
       for value in flat.slice(1) {
       if value != [] {
         if value != [English Standard Version]{
@@ -354,8 +398,7 @@
           }
         }
       }
-    }
-  }
+  } 
   v(0.1em)
   if (resp == true) {  
     PnC(leader)[This is the Gospel of the Lord.]
@@ -364,6 +407,8 @@
   if (pageBk == true) {
     pagebreak()
   }
+
+}
 } 
 
 // Template to Autoformat Planning Sections
