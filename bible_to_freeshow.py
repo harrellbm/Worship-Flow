@@ -8,14 +8,24 @@ Takes Bible references, pulls the ESV text from BibleGateway, and writes:
 
 Examples
 --------
+    python bible_to_freeshow.py --file yaag_2026_2027.tsv --out ./services
     python bible_to_freeshow.py --file references.txt --out ./services
     python bible_to_freeshow.py "John 3:16-18" "Psalm 23"      (undated)
     python bible_to_freeshow.py "John 3:16-18" --per-verse
     python bible_to_freeshow.py "Romans 8:28-39" --max-chars 220 --font-size 120
     python bible_to_freeshow.py                                 (interactive prompts)
 
-Reference file format
----------------------
+TSV file format
+---------------
+Expected columns include:
+    date | day of week | season | color | service | psalm | old testament reading | new testament reading | gospel
+
+Each non-empty reading cell is processed in order (psalm, old testament
+reading, new testament reading, gospel). Slash-separated options (e.g.
+"Mark 11:1-10 / Mark 13:24-37") are split into separate references.
+
+Text file format (also supported)
+---------------------------------
 A date line starts each set of references; every reference goes on its own
 line. Blank lines and lines starting with # are ignored.
 
@@ -28,7 +38,7 @@ line. Blank lines and lines starting with # are ignored.
     Psalm 119:97-104 (99)
     Luke 2:40-52
 
-Full dates also work: 2026-12-13, 12/13/2026, "December 13, 2026", ...
+Full dates also work: 2026-12-13, 12/13/2026, 11-29-2026, "December 13, 2026", ...
 
 Lectionary notation is cleaned up before searching:
   * "(6)" after a psalm is a refrain verse and is dropped
@@ -50,6 +60,8 @@ Notes
 """
 
 import argparse
+import csv
+import io
 import json
 import re
 import sys
@@ -74,6 +86,13 @@ USER_AGENT = (
 )
 GROUP_COLOR = "#5825f5"
 SHOW_CATEGORY = "Scripture"
+
+READING_COLUMNS = (
+    "psalm",
+    "old testament reading",
+    "new testament reading",
+    "gospel",
+)
 
 # Elements inside the passage container that are not scripture text.
 STRIP_SELECTORS = (
@@ -436,6 +455,83 @@ def parse_reference_lines(lines, source="input", start_year=None, interactive_ye
     return items
 
 
+def is_tsv_content(path, text):
+    """Return True if the file is a TSV reading schedule."""
+    if Path(path).suffix.lower() == ".tsv":
+        return True
+    first_line = next((ln for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")), "")
+    if "\t" not in first_line:
+        return False
+    headers = {h.strip().lower() for h in first_line.split("\t")}
+    return "date" in headers and any(col in headers for col in READING_COLUMNS)
+
+
+def parse_reference_tsv(text, source="input", start_year=None, interactive_year=False):
+    """Parse a TSV schedule into [(iso_date_or_None, reference), ...]."""
+    non_comment_lines = [
+        ln for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")
+    ]
+    if not non_comment_lines:
+        return []
+
+    reader = csv.DictReader(io.StringIO("\n".join(non_comment_lines)), delimiter="\t")
+    if not reader.fieldnames:
+        raise ValueError(f"{source}: missing TSV header row")
+
+    normalized_fields = {(fn or "").strip().lower(): fn for fn in reader.fieldnames}
+    if "date" not in normalized_fields:
+        raise ValueError(f"{source}: TSV file must include a 'date' column")
+
+    available_reading_cols = [
+        normalized_fields[col] for col in READING_COLUMNS if col in normalized_fields
+    ]
+    if not available_reading_cols:
+        raise ValueError(
+            f"{source}: TSV file must include at least one reading column "
+            f"({', '.join(READING_COLUMNS)})"
+        )
+
+    items, year, prev = [], start_year, None
+    for row_num, row in enumerate(reader, 2):
+        raw_date = (row.get(normalized_fields["date"]) or "").strip()
+        row_date = None
+        if raw_date:
+            try:
+                parsed = parse_date(raw_date)
+                if parsed is None:
+                    raise ValueError(f"unrecognized date: {raw_date!r}")
+                if parsed[0] == "full":
+                    row_date = parsed[1]
+                    y, m, d = map(int, row_date.split("-"))
+                    year, prev = y, (m, d)
+                else:
+                    _, m, d = parsed
+                    if year is None:
+                        if interactive_year and sys.stdin.isatty():
+                            year = prompt_start_year(f"{source} (date {raw_date!r})")
+                        else:
+                            raise ValueError(
+                                f"date {raw_date!r} has no year (use --year, or put the year in the file name)"
+                            )
+                    if prev is not None and (m, d) < prev:
+                        year += 1
+                    prev = (m, d)
+                    row_date = datetime(year, m, d).strftime("%Y-%m-%d")
+            except ValueError as exc:
+                raise ValueError(f"{source}, row {row_num}: {exc}") from None
+
+        for col_name in available_reading_cols:
+            cell = (row.get(col_name) or "").strip()
+            if not cell:
+                continue
+            for part in re.split(r"\s*/\s*", cell):
+                ref = part.strip()
+                if ref:
+                    items.append((row_date, ref))
+
+    return items
+
+
 def prompt_user_setup(args):
     """Walk the user through required and optional inputs interactively."""
     print("\n=== FreeShow Bible Slide Setup ===")
@@ -453,11 +549,11 @@ def prompt_user_setup(args):
     # 2. References source: file or direct entry
     if not args.file and not args.references:
         src_choice = input(
-            "Reference source: [1] Type references now or [2] Load from a file? [1/2]: "
+            "Reference source: [1] Type references now or [2] Load from a TSV/text file? [1/2]: "
         ).strip()
         if src_choice == "2":
             while True:
-                file_path = input("Enter path to reference file: ").strip().strip('"').strip("'")
+                file_path = input("Enter path to TSV or text file: ").strip().strip('"').strip("'")
                 if file_path and Path(file_path).is_file():
                     args.file = file_path
                     break
@@ -578,6 +674,7 @@ def clean_reference(ref, include_optional=False):
 
     rest = PAREN.sub(repl, rest)
     rest = re.sub(r"(?<=\d)[a-d](?![A-Za-z])", "", rest)   # 31b -> 31
+    rest = re.sub(r"\s*-+\s*", "-", rest)                   # 5:20 - 6:10 or 52:13--53:12 -> 5:20-6:10
     rest = re.sub(r"(\d+):\s+(?=\d+:)", "", rest)           # dangling "18: " before "19:9"
     rest = re.sub(r":\s+", ":", rest)                        # "2: 15-20" -> "2:15-20"
     tokens = [t for t in re.split(r"[,;\s]+", rest.strip(" :;,")) if t]
@@ -610,21 +707,30 @@ def collect_references(args):
                 print(f"Using {start_year} as the year of the first date (from the file name; override with --year).")
         text = Path(args.file).read_text(encoding="utf-8-sig")
         before = len(items)
-        items += parse_reference_lines(
-            text.splitlines(), args.file, start_year, interactive_year=True
-        )
+        if is_tsv_content(args.file, text):
+            items += parse_reference_tsv(
+                text, args.file, start_year, interactive_year=True
+            )
+        else:
+            items += parse_reference_lines(
+                text.splitlines(), args.file, start_year, interactive_year=True
+            )
         print(f"Read {len(items) - before} references from {args.file}")
         print(f"First date: {items[0][0] if items else 'none'} First reference: {items[0][1] if items else 'none'}")
         print(f"Last date: {items[-1][0] if items else 'none'} Last reference: {items[-1][1] if items else 'none'}")
     if not items and not sys.stdin.isatty():
-        items += parse_reference_lines(sys.stdin.read().splitlines(), "stdin", start_year)
+        stdin_text = sys.stdin.read()
+        if is_tsv_content("stdin", stdin_text):
+            items += parse_reference_tsv(stdin_text, "stdin", start_year)
+        else:
+            items += parse_reference_lines(stdin_text.splitlines(), "stdin", start_year)
     return items
 
 
 def main():
     p = argparse.ArgumentParser(description="Bible references -> FreeShow shows + text files (ESV via BibleGateway)")
     p.add_argument("references", nargs="*", help='e.g. "John 3:16-18" "Psalm 23"')
-    p.add_argument("-f", "--file", help="text file: a date line, then one reference per line, repeated for each set (# for comments)")
+    p.add_argument("-f", "--file", help="TSV schedule file or text file with dates and Bible references (# for comments)")
     p.add_argument("-o", "--out", default="output", help="output folder (default: ./output)")
     p.add_argument("--max-chars", type=int, default=180, help="approx. max characters per slide (default 180)")
     p.add_argument("--font-size", type=int, default=120, help="slide font size in pt (default 120)")
@@ -634,7 +740,7 @@ def main():
     p.add_argument("--no-ref-line", action="store_true", help="omit the reference label on each slide")
     p.add_argument("--delay", type=float, default=2.0, help="seconds to wait between requests (default 2)")
     p.add_argument("--year", type=int, help="year of the FIRST date in the file, for dates like 28-Nov "
-                   "(default: taken from the file name, e.g. yaag_2027.txt)")
+                   "(default: taken from the file name, e.g. yaag_2027.tsv)")
     p.add_argument("--include-optional", action="store_true",
                    help="include optional verses written in parentheses, e.g. Luke 3:1-14 (15-20)")
     p.add_argument("--overwrite", action="store_true",
