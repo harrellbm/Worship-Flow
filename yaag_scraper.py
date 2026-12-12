@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 Scrape the Lutheran lectionary (YAAG.org) for a given year and write a TSV file
-with columns: date, service, psalm, old testament reading, new testament reading, gospel.
+with columns: date, day of week, service, psalm, old testament reading,
+new testament reading, gospel.
 
 Usage:
     python yaag_scraper.py 2026
@@ -13,6 +14,7 @@ Requires:
 
 import argparse
 import csv
+from datetime import date as dt_date
 import re
 import sys
 
@@ -32,6 +34,7 @@ GOSPEL_COL = 6
 
 COLUMNS = [
     "date",
+    "day of week",
     "service",
     "psalm",
     "old testament reading",
@@ -55,6 +58,15 @@ MONTH_TO_NUM = {
 }
 
 NEXT_YEAR_MONTH_NUMS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+
+NON_SUNDAY_LABELS = {
+    0: "Mon",
+    1: "Tue",
+    2: "Wed",
+    3: "Thur",
+    4: "Fri",
+    5: "Sat",
+}
 
 
 def fetch_html(year: int) -> str:
@@ -146,6 +158,24 @@ def format_date(date_str: str, church_year: int) -> str:
     return f"{stripped}, {fallback_year}"
 
 
+def format_day_of_week(mm_dd_yyyy: str) -> str:
+    """Return 'N Sun' for Sundays or a short weekday label like 'Thur' for other days."""
+    m = re.fullmatch(r"(\d{2})-(\d{2})-(\d{4})", mm_dd_yyyy.strip())
+    if not m:
+        return ""
+    month, day, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    try:
+        d = dt_date(year, month, day)
+    except ValueError:
+        return ""
+
+    weekday = d.weekday()
+    if weekday == 6:
+        sunday_num = (day - 1) // 7 + 1
+        return f"{sunday_num} Sun"
+    return NON_SUNDAY_LABELS[weekday]
+
+
 def cell_lines(cell) -> list[str]:
     """
     Return the non-empty text lines in a cell.
@@ -172,6 +202,7 @@ def parse_readings(html: str, church_year: int) -> list[dict[str, str]]:
     records: list[dict[str, list[str] | str]] = []
     current_record: dict[str, list[str] | str] | None = None
     current_date: str = ""
+    current_dow: str = ""
     current_title: str = ""
 
     for row in soup.find_all("tr"):
@@ -187,9 +218,11 @@ def parse_readings(html: str, church_year: int) -> list[dict[str, str]]:
 
         if raw_date:
             current_date = format_date(raw_date, church_year)
+            current_dow = format_day_of_week(current_date)
             current_title = title
             current_record = {
                 "date": current_date,
+                "day of week": current_dow,
                 "service": current_title,
                 "psalm": [],
                 "old testament reading": [],
@@ -201,6 +234,7 @@ def parse_readings(html: str, church_year: int) -> list[dict[str, str]]:
             current_title = title
             current_record = {
                 "date": current_date,
+                "day of week": current_dow,
                 "service": current_title,
                 "psalm": [],
                 "old testament reading": [],
@@ -222,6 +256,7 @@ def parse_readings(html: str, church_year: int) -> list[dict[str, str]]:
         rows.append(
             {
                 "date": str(rec["date"]),
+                "day of week": str(rec["day of week"]),
                 "service": str(rec["service"]),
                 "psalm": " / ".join(rec["psalm"]),  # type: ignore[arg-type]
                 "old testament reading": " / ".join(rec["old testament reading"]),  # type: ignore[arg-type]
