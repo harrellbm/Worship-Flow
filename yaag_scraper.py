@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """
-Scrape the Lutheran lectionary (YAAG.org) for a given year and write each
-date and service/festival title followed by its verse references to a plain
-text file.
+Scrape the Lutheran lectionary (YAAG.org) for a given year and write a TSV file
+with columns: date, service, psalm, old testament reading, new testament reading, gospel.
 
 Usage:
     python yaag_scraper.py 2026
-    python yaag_scraper.py 2026 -o my_readings.txt
+    python yaag_scraper.py 2026 -o my_readings.tsv
 
 Requires:
     pip install requests beautifulsoup4
 """
 
 import argparse
+import csv
 import re
 import sys
 
@@ -25,7 +25,36 @@ BASE_URL = "https://yaag.org/"
 # 0 SEASON | 1 DATE | 2 SUNDAY/FESTIVAL | 3 PSALM | 4 1st READING | 5 2nd READING | 6 GOSPEL
 DATE_COL = 1
 FESTIVAL_COL = 2
-READING_COLS = (3, 4, 5, 6)
+PSALM_COL = 3
+OT_COL = 4
+NT_COL = 5
+GOSPEL_COL = 6
+
+COLUMNS = [
+    "date",
+    "service",
+    "psalm",
+    "old testament reading",
+    "new testament reading",
+    "gospel",
+]
+
+MONTH_TO_NUM = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+
+NEXT_YEAR_MONTH_NUMS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
 
 
 def fetch_html(year: int) -> str:
@@ -46,12 +75,10 @@ def fix_stray_parens(text: str) -> str:
     parentheses such as 'Luke 2:(1-14) 15-20' are left alone.
     """
     while text.count(")") > text.count("("):
-        # Find the last occurrence of a ')' followed by whitespace and a digit, which
         matches = list(re.finditer(r"\s*\)\s+(?=\d)", text))
         if not matches:
             break
         m = matches[-1]
-        # Replace the last match with a comma, leaving the rest of the text unchanged.
         text = text[: m.start()] + ", " + text[m.end() :]
     return text
 
@@ -64,6 +91,59 @@ def clean(text: str) -> str:
     text = re.sub(r"\s+,", ",", text)  # 'Luke 3:1-14 , 15-20' -> 'Luke 3:1-14, 15-20'
     text = fix_stray_parens(text)
     return text
+
+
+def format_date(date_str: str, church_year: int) -> str:
+    """Convert a date string into mm-dd-yyyy using the church year."""
+    if not date_str:
+        return date_str
+
+    stripped = date_str.strip()
+    if re.fullmatch(r"\d{2}-\d{2}-\d{4}", stripped):
+        return stripped
+
+    # Match "<Day>-<Month>" (e.g. "1-Dec", "29-Nov") or "<Month> <Day>" (e.g. "Nov 29")
+    day_first = re.search(
+        r"\b(\d{1,2})[-/\s]+([A-Za-z]+)(?:[-/\s,]+(\d{4}))?\b",
+        stripped,
+    )
+    month_first = re.search(
+        r"\b([A-Za-z]+)[-/\s]+(\d{1,2})(?:[-/\s,]+(\d{4}))?\b",
+        stripped,
+    )
+
+    day: int | None = None
+    month: int | None = None
+    explicit_year: str | None = None
+
+    if day_first and MONTH_TO_NUM.get(day_first.group(2).lower()):
+        day = int(day_first.group(1))
+        month = MONTH_TO_NUM.get(day_first.group(2).lower())
+        explicit_year = day_first.group(3)
+    elif month_first and MONTH_TO_NUM.get(month_first.group(1).lower()):
+        month = MONTH_TO_NUM.get(month_first.group(1).lower())
+        day = int(month_first.group(2))
+        explicit_year = month_first.group(3)
+
+    if month and day is not None and 1 <= day <= 31:
+        if explicit_year:
+            year = int(explicit_year)
+        elif month in NEXT_YEAR_MONTH_NUMS:
+            year = church_year + 1
+        else:
+            year = church_year
+        return f"{month:02d}-{day:02d}-{year:04d}"
+
+    # Fallback if the date string is a non-standard label or range
+    month_match = re.search(r"\b([A-Za-z]+)\b", stripped)
+    fallback_year = church_year
+    if month_match:
+        m_num = MONTH_TO_NUM.get(month_match.group(1).lower())
+        if m_num in NEXT_YEAR_MONTH_NUMS:
+            fallback_year = church_year + 1
+    if re.search(r"\b\d{4}\s*$", stripped):
+        return stripped
+    return f"{stripped}, {fallback_year}"
 
 
 def cell_lines(cell) -> list[str]:
@@ -79,75 +159,102 @@ def cell_lines(cell) -> list[str]:
     return [c for c in (clean(line) for line in raw.splitlines()) if c]
 
 
-def format_heading(date: str, title: str) -> str:
-    """Combine date and service/festival title cleanly."""
-    if date and title:
-        return f"{date} - {title}"
-    return date or title
+def append_unique(target: list[str], items: list[str]) -> None:
+    for item in items:
+        if item not in target:
+            target.append(item)
 
 
-def parse_readings(html: str) -> list[tuple[str, list[str]]]:
-    """Return a list of (date_and_title, [verse references]) in page order."""
+def parse_readings(html: str, church_year: int) -> list[dict[str, str]]:
+    """Return a list of row dictionaries matching COLUMNS in page order."""
     soup = BeautifulSoup(html, "html.parser")
 
-    groups: list[tuple[str, list[str]]] = []
+    records: list[dict[str, list[str] | str]] = []
+    current_record: dict[str, list[str] | str] | None = None
     current_date: str = ""
     current_title: str = ""
-    current_refs: list[str] | None = None
 
     for row in soup.find_all("tr"):
         cells = row.find_all(["td", "th"], recursive=False)
         if len(cells) < 7:
             continue  # not a lectionary data row
 
-        date = clean(cells[DATE_COL].get_text(" "))
+        raw_date = clean(cells[DATE_COL].get_text(" "))
         title = " / ".join(cell_lines(cells[FESTIVAL_COL]))
 
-        if date.upper() == "DATE" or title.upper() in {"SUNDAY/FESTIVAL", "FESTIVAL"}:
+        if raw_date.upper() == "DATE" or title.upper() in {"SUNDAY/FESTIVAL", "FESTIVAL"}:
             continue  # header row
 
-        if date:
-            # A new date starts a new reading group
-            current_date = date
+        if raw_date:
+            current_date = format_date(raw_date, church_year)
             current_title = title
-            current_refs = []
-            groups.append((format_heading(current_date, current_title), current_refs))
+            current_record = {
+                "date": current_date,
+                "service": current_title,
+                "psalm": [],
+                "old testament reading": [],
+                "new testament reading": [],
+                "gospel": [],
+            }
+            records.append(current_record)
         elif title and title != current_title and current_date:
-            # A distinct service title on the same date (e.g., another Christmas service)
             current_title = title
-            current_refs = []
-            groups.append((format_heading(current_date, current_title), current_refs))
+            current_record = {
+                "date": current_date,
+                "service": current_title,
+                "psalm": [],
+                "old testament reading": [],
+                "new testament reading": [],
+                "gospel": [],
+            }
+            records.append(current_record)
 
-        if current_refs is None:
+        if current_record is None:
             continue  # readings before any date (shouldn't happen)
 
-        # A row with a blank date (and same/blank title) belongs to the current
-        # service: extra/alternate readings continued on a following line.
-        for col in READING_COLS:
-            for ref in cell_lines(cells[col]):
-                if ref not in current_refs:
-                    current_refs.append(ref)
+        append_unique(current_record["psalm"], cell_lines(cells[PSALM_COL]))
+        append_unique(current_record["old testament reading"], cell_lines(cells[OT_COL]))
+        append_unique(current_record["new testament reading"], cell_lines(cells[NT_COL]))
+        append_unique(current_record["gospel"], cell_lines(cells[GOSPEL_COL]))
 
-    return groups
+    rows: list[dict[str, str]] = []
+    for rec in records:
+        rows.append(
+            {
+                "date": str(rec["date"]),
+                "service": str(rec["service"]),
+                "psalm": " / ".join(rec["psalm"]),  # type: ignore[arg-type]
+                "old testament reading": " / ".join(rec["old testament reading"]),  # type: ignore[arg-type]
+                "new testament reading": " / ".join(rec["new testament reading"]),  # type: ignore[arg-type]
+                "gospel": " / ".join(rec["gospel"]),  # type: ignore[arg-type]
+            }
+        )
+
+    return rows
 
 
-def write_output(groups: list[tuple[str, list[str]]], path: str) -> None:
-    with open(path, "w", encoding="utf-8") as f:
-        for i, (heading, refs) in enumerate(groups):
-            if i:
-                f.write("\n")
-            f.write(f"{heading}\n")
-            for ref in refs:
-                f.write(f"{ref}\n")
+def write_tsv(rows: list[dict[str, str]], path: str) -> None:
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=COLUMNS,
+            delimiter="\t",
+            lineterminator="\n",
+            extrasaction="ignore",
+        )
+        writer.writeheader()
+        writer.writerows(rows)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Scrape YAAG.org readings by date and service.")
+    parser = argparse.ArgumentParser(
+        description="Scrape YAAG.org readings by date and service into a TSV file."
+    )
     parser.add_argument("year", type=int, help="First year of the church-year pair, e.g. 2026")
-    parser.add_argument("-o", "--output", help="Output text file (default: yaag_<year>.txt)")
+    parser.add_argument("-o", "--output", help="Output TSV file (default: yaag_<year>.tsv)")
     args = parser.parse_args()
 
-    output = args.output or f"yaag_{args.year}.txt"
+    output = args.output or f"yaag_{args.year}.tsv"
 
     try:
         html = fetch_html(args.year)
@@ -155,13 +262,13 @@ def main() -> int:
         print(f"Error fetching page: {e}", file=sys.stderr)
         return 1
 
-    groups = parse_readings(html)
-    if not groups:
+    rows = parse_readings(html, args.year)
+    if not rows:
         print("No readings found. The site layout may have changed.", file=sys.stderr)
         return 1
 
-    write_output(groups, output)
-    print(f"Wrote {len(groups)} entries to {output}")
+    write_tsv(rows, output)
+    print(f"Wrote {len(rows)} entries to {output}")
     return 0
 
 
