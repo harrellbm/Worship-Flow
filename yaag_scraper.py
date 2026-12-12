@@ -14,7 +14,7 @@ Requires:
 
 import argparse
 import csv
-from datetime import date as dt_date
+from datetime import date as dt_date, timedelta
 import re
 import sys
 
@@ -181,20 +181,25 @@ def format_date(
     return f"{stripped}, {calendar_year}", calendar_year, prev_md
 
 
-def format_day_of_week(mm_dd_yyyy: str) -> str:
-    """Return 'N Sun' for Sundays or a short weekday label like 'Thur' for other days."""
+def parse_mm_dd_yyyy(mm_dd_yyyy: str) -> dt_date | None:
+    """Parse an 'mm-dd-yyyy' string into a datetime.date object."""
     m = re.fullmatch(r"(\d{2})-(\d{2})-(\d{4})", mm_dd_yyyy.strip())
     if not m:
-        return ""
-    month, day, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        return None
     try:
-        d = dt_date(year, month, day)
+        return dt_date(int(m.group(3)), int(m.group(1)), int(m.group(2)))
     except ValueError:
-        return ""
+        return None
 
+
+def format_day_of_week(mm_dd_yyyy: str) -> str:
+    """Return 'N Sun' for Sundays or a short weekday label like 'Thur' for other days."""
+    d = parse_mm_dd_yyyy(mm_dd_yyyy)
+    if d is None:
+        return ""
     weekday = d.weekday()
     if weekday == 6:
-        sunday_num = (day - 1) // 7 + 1
+        sunday_num = (d.day - 1) // 7 + 1
         return f"{sunday_num} Sun"
     return NON_SUNDAY_LABELS[weekday]
 
@@ -235,6 +240,132 @@ def format_color(season: str, service: str) -> str:
             return color
 
     return ""
+
+
+def insert_placeholder_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    """
+    Insert placeholder rows for:
+    - Wednesdays in Advent (excluding the Wednesday of Christmas week)
+    - Wednesdays in Lent (before Palm Sunday, excluding the Wednesday after Palm Sunday)
+    - Easter Sunrise right before the regular Easter Sunday row
+    """
+    existing_dates = {r["date"] for r in rows}
+
+    advent_dates = [
+        parse_mm_dd_yyyy(r["date"])
+        for r in rows
+        if "advent" in r["season"].lower() and parse_mm_dd_yyyy(r["date"])
+    ]
+    lent_dates = [
+        parse_mm_dd_yyyy(r["date"])
+        for r in rows
+        if "lent" in r["season"].lower() and parse_mm_dd_yyyy(r["date"])
+    ]
+    palm_sunday_dates = [
+        parse_mm_dd_yyyy(r["date"])
+        for r in rows
+        if "palm sunday" in r["service"].lower() and parse_mm_dd_yyyy(r["date"])
+    ]
+    easter_dates = [
+        parse_mm_dd_yyyy(r["date"])
+        for r in rows
+        if "easter" in r["season"].lower() and parse_mm_dd_yyyy(r["date"])
+    ]
+
+    placeholders_by_date: dict[str, list[dict[str, str]]] = {}
+
+    if advent_dates:
+        start_adv = min(advent_dates)
+        christmas_day = dt_date(start_adv.year, 12, 25)
+        christmas_week_start = christmas_day - timedelta(
+            days=(christmas_day.weekday() + 1) % 7
+        )
+        cur = start_adv
+        while cur < christmas_week_start:
+            if cur.weekday() == 2:
+                ds = cur.strftime("%m-%d-%Y")
+                if ds not in existing_dates and ds not in placeholders_by_date:
+                    placeholders_by_date[ds] = [
+                        {
+                            "date": ds,
+                            "day of week": "Wed",
+                            "season": "Advent",
+                            "color": format_color("Advent", "Midweek Advent"),
+                            "service": "Midweek Advent",
+                            "psalm": "",
+                            "old testament reading": "",
+                            "new testament reading": "",
+                            "gospel": "",
+                        }
+                    ]
+            cur += timedelta(days=1)
+
+    if lent_dates:
+        start_lent = min(lent_dates)
+        if palm_sunday_dates:
+            end_lent = min(palm_sunday_dates)
+        elif easter_dates:
+            end_lent = min(easter_dates) - timedelta(days=7)
+        else:
+            end_lent = max(lent_dates) + timedelta(days=7)
+
+        cur = start_lent
+        while cur < end_lent:
+            if cur.weekday() == 2:
+                ds = cur.strftime("%m-%d-%Y")
+                if ds not in existing_dates and ds not in placeholders_by_date:
+                    placeholders_by_date[ds] = [
+                        {
+                            "date": ds,
+                            "day of week": "Wed",
+                            "season": "Lent",
+                            "color": format_color("Lent", "Midweek Lent"),
+                            "service": "Midweek Lent",
+                            "psalm": "",
+                            "old testament reading": "",
+                            "new testament reading": "",
+                            "gospel": "",
+                        }
+                    ]
+            cur += timedelta(days=1)
+
+    # Add Easter Sunrise right before the regular Easter Sunday row
+    expanded_rows: list[dict[str, str]] = []
+    added_sunrise_dates: set[str] = set()
+    for r in rows:
+        if "easter sunday" in r["service"].lower() and r["date"] not in added_sunrise_dates:
+            added_sunrise_dates.add(r["date"])
+            sunrise_season = r["season"] or "Easter"
+            expanded_rows.append(
+                {
+                    "date": r["date"],
+                    "day of week": r["day of week"],
+                    "season": sunrise_season,
+                    "color": format_color(sunrise_season, "Easter Sunrise"),
+                    "service": "Easter Sunrise",
+                    "psalm": "",
+                    "old testament reading": "",
+                    "new testament reading": "",
+                    "gospel": "",
+                }
+            )
+        expanded_rows.append(r)
+
+    if not placeholders_by_date:
+        return expanded_rows
+
+    merged: list[tuple[dt_date, int, dict[str, str]]] = []
+    for idx, r in enumerate(expanded_rows):
+        d = parse_mm_dd_yyyy(r["date"])
+        merged.append((d if d else dt_date.max, idx, r))
+
+    for idx, (ds, prows) in enumerate(sorted(placeholders_by_date.items())):
+        d = parse_mm_dd_yyyy(ds)
+        for p_offset, prow in enumerate(prows):
+            merged.append((d if d else dt_date.max, len(expanded_rows) + idx * 10 + p_offset, prow))
+
+    merged.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in merged]
 
 
 def cell_lines(cell) -> list[str]:
@@ -341,7 +472,7 @@ def parse_readings(html: str, church_year: int) -> list[dict[str, str]]:
             }
         )
 
-    return rows
+    return insert_placeholder_rows(rows)
 
 
 def write_tsv(rows: list[dict[str, str]], path: str) -> None:
@@ -365,8 +496,8 @@ def main() -> int:
     parser.add_argument("-o", "--output", help="Output TSV file (default: yaag_<year>.tsv)")
     args = parser.parse_args()
 
-    output = args.output or f"yaag_{args.year}.tsv"
-
+    output = args.output or f"yaag_{args.year}_{args.year + 1}.tsv"
+    print(f"Fetching readings for church year {args.year}-{args.year + 1}...")
     try:
         html = fetch_html(args.year)
     except requests.RequestException as e:
