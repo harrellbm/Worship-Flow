@@ -4,12 +4,12 @@ bible_to_worship.py
 
 Takes Bible references (via CLI arguments, TSV schedule, text file, stdin, or
 interactive prompts), pulls the ESV text from BibleGateway, and outputs per
-service/date or reference set:
-  * FreeShow show files (.show, JSON) in <out>/freeshow/
-  * Plain text files (.txt) in <out>/text/
-  * Self-contained Typst worship documents (.typ) in <out>/typst/ (with unused
-    library functions and extra library comments/docs stripped, plus optional
-    compiled PDFs with --compile)
+service/date or reference set into <out>/<date>/ (or <out>/undated/):
+  * FreeShow show files (.show, JSON)
+  * Plain text files (.txt)
+  * Self-contained Typst worship documents (.typ, with unused library functions
+    and extra library comments/docs stripped, plus optional compiled PDFs with
+    --compile)
 
 Examples
 --------
@@ -43,6 +43,11 @@ from pathlib import Path
 
 import requests
 from bs4 import BeautifulSoup
+
+# --------------------------------------------------------------------------- #
+# Default output location (edit this to change where files are saved)
+# --------------------------------------------------------------------------- #
+DEFAULT_OUTPUT_DIR = Path.home() / "Downloads"
 
 # --------------------------------------------------------------------------- #
 # BibleGateway & FreeShow constants
@@ -635,7 +640,7 @@ def build_document(
 def find_lib(arg: str | None) -> Path:
     here = Path(__file__).resolve().parent
     candidates = (
-        [Path(arg)]
+        [Path(arg).expanduser()]
         if arg
         else [d / n for n in LIB_NAMES for d in (here, Path.cwd())]
     )
@@ -926,7 +931,7 @@ def collect_references(args) -> list[tuple[str | None, str]]:
                     f"Using {start_year} as the year of the first date "
                     "(from the file name; override with --year)."
                 )
-        text = Path(args.file).read_text(encoding="utf-8-sig")
+        text = Path(args.file).expanduser().read_text(encoding="utf-8-sig")
         before = len(items)
         if is_tsv_content(args.file, text):
             items += parse_reference_tsv(
@@ -975,7 +980,7 @@ def prompt_user_setup(args) -> None:
                 file_path = (
                     input("Enter path to TSV or text file: ").strip().strip('"').strip("'")
                 )
-                if file_path and Path(file_path).is_file():
+                if file_path and Path(file_path).expanduser().is_file():
                     args.file = file_path
                     break
                 print("File not found. Please enter a valid file path.")
@@ -1006,7 +1011,7 @@ def prompt_user_setup(args) -> None:
                 entered.append((active_date, ref_line))
             args._prompted_items = entered
 
-    out_input = input(f"Output folder [{args.out}]: ").strip().strip('"').strip("'")
+    out_input = input(f"Type output folder or press Enter for default [{args.out}]: ").strip().strip('"').strip("'")
     if out_input:
         args.out = out_input
 
@@ -1035,7 +1040,12 @@ def main() -> None:
     p.add_argument(
         "-f", "--file", help="TSV schedule file or text file with dates and Bible references (# for comments)"
     )
-    p.add_argument("-o", "--out", default="output", help="output root folder (default: ./output)")
+    p.add_argument(
+        "-o",
+        "--out",
+        default=str(DEFAULT_OUTPUT_DIR),
+        help=f"output root folder (default: {DEFAULT_OUTPUT_DIR})",
+    )
     p.add_argument(
         "--typst-out",
         help="custom output .typ path (only when all inputs share one service date or 'undated')",
@@ -1116,11 +1126,8 @@ def main() -> None:
     except (ValueError, OSError, FileNotFoundError) as exc:
         p.error(str(exc))
 
-    out = Path(args.out)
-    show_dir, text_dir, typst_dir = out / "freeshow", out / "text", out / "typst"
-    show_dir.mkdir(parents=True, exist_ok=True)
-    text_dir.mkdir(parents=True, exist_ok=True)
-    typst_dir.mkdir(parents=True, exist_ok=True)
+    out = Path(args.out).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
 
     session = requests.Session()
     session.headers.update(
@@ -1139,6 +1146,10 @@ def main() -> None:
         if ref != raw_ref:
             label += f"   [from: {raw_ref}]"
 
+        group_key = date or "undated"
+        group_dir = out / group_key
+        group_dir.mkdir(parents=True, exist_ok=True)
+
         seq_counts[date] = seq_counts.get(date, 0) + 1
         seq_num = seq_counts[date]
         stem = "_".join(
@@ -1149,9 +1160,8 @@ def main() -> None:
             stem, n = f"{base}_{n}", n + 1
         used_stems.add(stem)
 
-        show_path = show_dir / f"{stem}.show"
-        text_path = text_dir / f"{stem}.txt"
-        group_key = date or "undated"
+        show_path = group_dir / f"{stem}.show"
+        text_path = group_dir / f"{stem}.txt"
 
         if show_path.exists() and text_path.exists() and not args.overwrite:
             print(f"- {label}: already exists, skipped")
@@ -1192,7 +1202,7 @@ def main() -> None:
             )
             passages_by_group[group_key].append(p_item)
 
-            print(f"\u2713 {label}: {len(verses)} verses -> {len(slides)} slides ({stem})")
+            print(f"\u2713 {label}: {len(verses)} verses -> {len(slides)} slides ({group_key}/{stem})")
         except Exception as exc:
             failures.append(label)
             print(f"\u2717 {label}: {exc}", file=sys.stderr)
@@ -1204,10 +1214,12 @@ def main() -> None:
 
     for group_key, group_passages in passages_by_group.items():
         group_passages.sort(key=lambda item: (item.seq, item.path.name))
+        group_dir = out / group_key
+        group_dir.mkdir(parents=True, exist_ok=True)
         typ_target = (
-            Path(args.typst_out)
+            Path(args.typst_out).expanduser()
             if args.typst_out
-            else typst_dir / f"{group_key}.typ"
+            else group_dir / f"{group_key}.typ"
         )
         typ_target.parent.mkdir(parents=True, exist_ok=True)
         typ_target.write_text(
