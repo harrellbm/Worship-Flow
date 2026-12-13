@@ -46,9 +46,25 @@ import requests
 from bs4 import BeautifulSoup
 
 # --------------------------------------------------------------------------- #
-# Default output location (edit this to change where files are saved)
+# Easy-to-edit defaults (change values here to update defaults across CLI & prompts)
 # --------------------------------------------------------------------------- #
-DEFAULT_OUTPUT_DIR = Path.home() / "Downloads"
+DEFAULTS = {
+    "output_dir": Path.home() / "Downloads",  # Root output folder
+    "typst_out": None,                        # Custom .typ path or None for <out>/<date>/<date>.typ
+    "lib_path": None,                         # Typst library path or None for auto-detect
+    "reading_type": None,                     # Force "ot" | "epistle" | "gospel" | "psalm" or None (auto)
+    "font_size": 120,                         # Slide font size in pt
+    "max_chars": None,                        # Optional max chars per slide or None (auto-fit to box)
+    "per_verse": False,                       # True = one slide per verse; False = passage slides
+    "verse_numbers": False,                   # True = include verse numbers
+    "verse_per_line": False,                  # True = start each verse on a new line
+    "no_ref_line": False,                     # True = hide bottom slide reference label
+    "year": None,                             # Starting year for yearless dates or None (auto/prompt)
+    "include_optional": False,                # True = include parenthetical optional verses from files
+    "compile_pdf": False,                     # True = compile generated .typ files to .pdf
+    "overwrite": False,                       # True = regenerate existing .show/.txt files
+    "delay": 2.0,                             # Seconds between BibleGateway requests
+}
 
 # --------------------------------------------------------------------------- #
 # BibleGateway & FreeShow constants
@@ -347,10 +363,10 @@ def build_slides(
     book: str,
     verses,
     show_numbers: bool,
-    font_size: int = 120,
-    max_chars: int | None = None,
-    per_verse: bool = False,
-    verse_per_line: bool = False,
+    font_size: int = DEFAULTS["font_size"],
+    max_chars: int | None = DEFAULTS["max_chars"],
+    per_verse: bool = DEFAULTS["per_verse"],
+    verse_per_line: bool = DEFAULTS["verse_per_line"],
 ) -> list[dict]:
     """
     Build slides that strictly fit inside the visible FreeShow text box,
@@ -1001,7 +1017,7 @@ def _merge_ranges(tokens: list[str]) -> str | None:
     )
 
 
-def clean_reference(ref: str, include_optional: bool = False) -> str:
+def clean_reference(ref: str, include_optional: bool = DEFAULTS["include_optional"]) -> str:
     ref = re.sub(r"\s+", " ", ref).strip()
     m = BOOK_REST.match(ref)
     if not m:
@@ -1253,74 +1269,90 @@ def main() -> None:
     p.add_argument(
         "-o",
         "--out",
-        default=str(DEFAULT_OUTPUT_DIR),
-        help=f"output root folder (default: {DEFAULT_OUTPUT_DIR})",
+        default=str(DEFAULTS["output_dir"]),
+        help=f"output root folder (default: {DEFAULTS['output_dir']})",
     )
     p.add_argument(
         "--typst-out",
+        default=DEFAULTS["typst_out"],
         help="custom output .typ path (only when all inputs share one service date or 'undated')",
     )
     p.add_argument(
         "--lib",
+        default=DEFAULTS["lib_path"],
         help="path to the Typst library (default: worshipPlanning_v2.typ next to this script, else worshipPlanning.typ)",
     )
     p.add_argument(
         "--type",
         choices=sorted(KINDS),
+        default=DEFAULTS["reading_type"],
         dest="kind",
         help="force the Typst reading type for every passage",
     )
     p.add_argument(
-        "--compile", action="store_true", help="compile generated Typst files to PDF"
+        "--compile",
+        action="store_true",
+        default=DEFAULTS["compile_pdf"],
+        help="compile generated Typst files to PDF",
     )
     p.add_argument(
-        "--font-size", type=int, default=120, help="slide font size in pt (default: 120)"
+        "--font-size",
+        type=int,
+        default=DEFAULTS["font_size"],
+        help=f"slide font size in pt (default: {DEFAULTS['font_size']})",
     )
     p.add_argument(
         "--max-chars",
         type=int,
-        default=None,
+        default=DEFAULTS["max_chars"],
         help="optional max character cap per slide (default: auto-fit to visible box)",
     )
     p.add_argument(
         "--per-verse",
         action="store_true",
+        default=DEFAULTS["per_verse"],
         help="create an individual slide for each verse",
     )
     p.add_argument(
         "--verse-numbers",
         action="store_true",
+        default=DEFAULTS["verse_numbers"],
         help="include verse numbers (omitted by default)",
     )
     p.add_argument(
         "--verse-per-line",
         action="store_true",
+        default=DEFAULTS["verse_per_line"],
         help="put each verse on its own line",
     )
     p.add_argument(
         "--no-ref-line",
         action="store_true",
+        default=DEFAULTS["no_ref_line"],
         help="omit the reference label on each slide",
     )
     p.add_argument(
         "--year",
         type=int,
+        default=DEFAULTS["year"],
         help="year of the FIRST date in the file, for dates like 28-Nov (default: taken from file name)",
     )
     p.add_argument(
         "--include-optional",
         action="store_true",
+        default=DEFAULTS["include_optional"],
         help="include optional verses written in parentheses, e.g. Luke 3:1-14 (15-20)",
     )
     p.add_argument(
         "--delay",
         type=float,
-        default=2.0,
-        help="seconds to wait between requests (default: 2.0)",
+        default=DEFAULTS["delay"],
+        help=f"seconds to wait between requests (default: {DEFAULTS['delay']})",
     )
     p.add_argument(
         "--overwrite",
         action="store_true",
+        default=DEFAULTS["overwrite"],
         help="regenerate existing .show and .txt files (default: skip them to resume)",
     )
     args = p.parse_args()
