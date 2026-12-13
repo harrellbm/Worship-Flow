@@ -13,8 +13,8 @@ service/date or reference set into <out>/<date>/ (or <out>/undated/):
 
 Examples
 --------
-    python bible_to_worship.py --file yaag_2026_2027.tsv --out ./services
-    python bible_to_worship.py --file references.txt --out ./services --compile
+    python bible_to_worship.py --file yaag_2026_2027.tsv
+    python bible_to_worship.py --file references.txt --compile
     python bible_to_worship.py "John 3:16-18" "Psalm 23" --out ./out
     python bible_to_worship.py --file advent3.txt --type epistle --compile
     python bible_to_worship.py
@@ -30,6 +30,7 @@ import argparse
 import csv
 import io
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -65,6 +66,12 @@ USER_AGENT = (
 )
 GROUP_COLOR = "#5825f5"
 SHOW_CATEGORY = "Scripture"
+
+# Visible FreeShow main text box geometry (px)
+TEXT_BOX_TOP = 70
+TEXT_BOX_LEFT = 100
+TEXT_BOX_WIDTH = 1720
+TEXT_BOX_HEIGHT = 790
 
 READING_COLUMNS = (
     "psalm",
@@ -143,7 +150,6 @@ GUIDE_RE = re.compile(r"(?ms)^// >>> USER GUIDE BEGIN.*?^// <<< USER GUIDE END[^
 BLOCK_COMMENT_RE = re.compile(r"/\*[\s\S]*?\*/")
 DOC_COMMENT_RE = re.compile(r"(?m)^[ \t]*///[^\n]*\n?")
 LINE_COMMENT_RE = re.compile(r"(?m)^[ \t]*//(?!\s*={4,})[^\n]*\n?")
-LET_DEF_RE = re.compile(r"(?m)^[ \t]*#let\s+([A-Za-z_][A-Za-z0-9_-]*)\b")
 _SPECIAL = re.compile(r"([\\#$*_`@<>\[\]~])")
 
 
@@ -226,7 +232,7 @@ def fetch_passage(session: requests.Session, reference: str):
 
 
 # --------------------------------------------------------------------------- #
-# Slide building
+# Slide building & visible-box overflow fitting
 # --------------------------------------------------------------------------- #
 def split_text(text: str, limit: int, level: int = 0) -> list[str]:
     if len(text) <= limit or level >= len(SPLITTERS):
@@ -271,41 +277,149 @@ def format_reference(book: str, verse_keys) -> str:
     return f"{book} " + "; ".join(parts)
 
 
-def build_slides(book: str, verses, max_chars: int, show_numbers: bool, per_verse: bool = False):
-    if per_verse:
-        slides = []
-        for ch, v, text in verses:
-            num = str(v) if show_numbers else None
-            reserve = len(num) + 1 if num else 0
-            pieces = split_text(text, max(max_chars - reserve, 20))
-            for i, piece in enumerate(pieces):
-                seg = (ch, v, num if i == 0 else None, piece)
-                slides.append(
-                    {"label": format_reference(book, [(ch, v)]), "segments": [seg]}
-                )
-        return slides
+def slide_capacity(font_size: int, max_chars: int | None) -> tuple[int, int, int]:
+    """
+    Estimate visible box capacity for `font_size` inside TEXT_BOX_WIDTH x TEXT_BOX_HEIGHT.
+    Returns `(max_lines, chars_per_line, max_slide_chars)`.
+    """
+    safe_font = max(font_size, 12)
+    px_per_pt = 96.0 / 72.0
+    line_height_px = safe_font * px_per_pt * 1.32
+    max_lines = max(1, int(TEXT_BOX_HEIGHT // line_height_px))
 
-    segments = []
+    avg_char_width_px = safe_font * px_per_pt * 0.46
+    chars_per_line = max(12, int(TEXT_BOX_WIDTH // avg_char_width_px))
+
+    box_char_budget = max(24, max_lines * chars_per_line)
+    effective_limit = (
+        min(max_chars, box_char_budget) if max_chars and max_chars > 0 else box_char_budget
+    )
+    return max_lines, chars_per_line, effective_limit
+
+
+def _segment_display_len(seg) -> int:
+    _, _, num, text = seg
+    return len(text) + (len(num) + 1 if num else 0)
+
+
+def _segment_lines_needed(seg, chars_per_line: int) -> int:
+    return max(1, math.ceil(_segment_display_len(seg) / max(chars_per_line, 1)))
+
+
+def _split_segment_to_limit(seg, max_seg_chars: int):
+    ch, v, num, text = seg
+    reserve = len(num) + 1 if num else 0
+    piece_limit = max(max_seg_chars - reserve, 12)
+    if _segment_display_len(seg) <= max_seg_chars:
+        return [seg]
+    return [
+        (ch, v, num if i == 0 else None, piece)
+        for i, piece in enumerate(split_text(text, piece_limit))
+    ]
+
+
+def _fits_in_slide(
+    current_segs: list,
+    candidate_seg,
+    max_lines: int,
+    chars_per_line: int,
+    max_slide_chars: int,
+    verse_per_line: bool,
+    per_verse: bool,
+) -> bool:
+    if per_verse and current_segs:
+        if (current_segs[0][0], current_segs[0][1]) != (candidate_seg[0], candidate_seg[1]):
+            return False
+
+    trial = current_segs + [candidate_seg]
+    total_chars = sum(_segment_display_len(s) for s in trial) + max(0, len(trial) - 1)
+    if total_chars > max_slide_chars:
+        return False
+
+    if verse_per_line:
+        lines_used = sum(_segment_lines_needed(s, chars_per_line) for s in trial)
+    else:
+        lines_used = max(1, math.ceil(total_chars / max(chars_per_line, 1)))
+    return lines_used <= max_lines
+
+
+def build_slides(
+    book: str,
+    verses,
+    show_numbers: bool,
+    font_size: int = 120,
+    max_chars: int | None = None,
+    per_verse: bool = False,
+    verse_per_line: bool = False,
+) -> list[dict]:
+    """
+    Build slides that strictly fit inside the visible FreeShow text box,
+    pushing any overflow onto the next slide and verifying down the entire
+    sequence until every slide fits.
+    """
+    max_lines, chars_per_line, max_slide_chars = slide_capacity(font_size, max_chars)
+
+    queue = []
     for ch, v, text in verses:
         num = str(v) if show_numbers else None
-        reserve = len(num) + 1 if num else 0
-        for i, piece in enumerate(split_text(text, max(max_chars - reserve, 20))):
-            segments.append((ch, v, num if i == 0 else None, piece))
+        queue.extend(_split_segment_to_limit((ch, v, num, text), max_slide_chars))
 
-    chunks, cur, size = [], [], 0
-    for seg in segments:
-        seg_len = len(seg[3]) + (len(seg[2]) + 1 if seg[2] else 0) + 1
-        if cur and size + seg_len > max_chars:
-            chunks.append(cur)
-            cur, size = [], 0
-        cur.append(seg)
-        size += seg_len
+    chunks: list[list] = []
+    cur: list = []
+
+    while queue:
+        seg = queue.pop(0)
+        if _fits_in_slide(
+            cur, seg, max_lines, chars_per_line, max_slide_chars, verse_per_line, per_verse
+        ):
+            cur.append(seg)
+        else:
+            if cur:
+                chunks.append(cur)
+                cur = []
+            if _fits_in_slide(
+                [], seg, max_lines, chars_per_line, max_slide_chars, verse_per_line, per_verse
+            ):
+                cur.append(seg)
+            else:
+                halved = max(12, len(seg[3]) // 2)
+                sub_pieces = split_text(seg[3], halved)
+                if len(sub_pieces) > 1:
+                    ch, v, num, _ = seg
+                    queue = [
+                        (ch, v, num if idx == 0 else None, p_txt)
+                        for idx, p_txt in enumerate(sub_pieces)
+                    ] + queue
+                else:
+                    cur.append(seg)
+
     if cur:
         chunks.append(cur)
+
+    # Cascading verification pass down all slides
+    idx = 0
+    while idx < len(chunks):
+        kept: list = []
+        overflow: list = []
+        for seg in chunks[idx]:
+            if not overflow and _fits_in_slide(
+                kept, seg, max_lines, chars_per_line, max_slide_chars, verse_per_line, per_verse
+            ):
+                kept.append(seg)
+            else:
+                overflow.append(seg)
+        if overflow:
+            chunks[idx] = kept
+            if idx + 1 < len(chunks):
+                chunks[idx + 1] = overflow + chunks[idx + 1]
+            else:
+                chunks.append(overflow)
+        idx += 1
 
     return [
         {"label": format_reference(book, [(s[0], s[1]) for s in c]), "segments": c}
         for c in chunks
+        if c
     ]
 
 
@@ -336,13 +450,17 @@ def build_show(name: str, slides, args):
     now = int(time.time() * 1000)
     slide_defs, layout_slides = {}, []
     ref_font_size = round(args.font_size * 0.6)
+    main_box_style = (
+        f"top:{TEXT_BOX_TOP}px;left:{TEXT_BOX_LEFT}px;"
+        f"height:{TEXT_BOX_HEIGHT}px;width:{TEXT_BOX_WIDTH}px;"
+    )
 
     for s in slides:
         items = [
             {
                 "type": "text",
                 "lines": make_lines(s["segments"], args.font_size, args.verse_per_line),
-                "style": "top:70px;left:100px;height:790px;width:1720px;",
+                "style": main_box_style,
                 "align": "align-items:center;",
             }
         ]
@@ -393,9 +511,10 @@ def build_show(name: str, slides, args):
 def build_text(name: str, slides, verse_per_line: bool) -> str:
     blocks = []
     for s in slides:
-        pieces = []
-        for _, _, num, text in s["segments"]:
-            pieces.append(f"{num.translate(SUPERSCRIPT)} {text}" if num else text)
+        pieces = [
+            f"{num.translate(SUPERSCRIPT)} {text}" if num else text
+            for _, _, num, text in s["segments"]
+        ]
         blocks.append(("\n" if verse_per_line else " ").join(pieces))
     body = "\n\n".join(blocks)
     return f"{name} ({VERSION})\n\n{body}\n\n{ESV_COPYRIGHT}\n"
@@ -404,12 +523,13 @@ def build_text(name: str, slides, verse_per_line: bool) -> str:
 def passage_from_slides(
     path: Path, date_key: str, seq: int, shown_ref: str, slides, verse_per_line: bool
 ) -> Passage:
-    paragraphs = []
-    for s in slides:
-        pieces = []
-        for _, _, num, text in s["segments"]:
-            pieces.append(f"{num.translate(SUPERSCRIPT)} {text}" if num else text)
-        paragraphs.append(("\n" if verse_per_line else " ").join(pieces))
+    paragraphs = [
+        ("\n" if verse_per_line else " ").join(
+            f"{num.translate(SUPERSCRIPT)} {text}" if num else text
+            for _, _, num, text in s["segments"]
+        )
+        for s in slides
+    ]
     return Passage(
         path=path,
         date=date_key,
@@ -959,61 +1079,89 @@ def collect_references(args) -> list[tuple[str | None, str]]:
     return items
 
 
+def _ask_yes_no(prompt: str, default: bool = False) -> bool:
+    hint = "Y/n" if default else "y/N"
+    while True:
+        raw = input(f"{prompt} [{hint}]: ").strip().lower()
+        if not raw:
+            return default
+        if raw in ("y", "yes", "true", "1"):
+            return True
+        if raw in ("n", "no", "false", "0"):
+            return False
+        print("Please enter 'y' or 'n' (or press Enter for default).")
+
+
 def prompt_user_setup(args) -> None:
     print("\n=== FreeShow + Typst Bible Setup ===")
+    print("Press Enter to accept the default in brackets.\n")
 
-    if not args.per_verse:
-        choice = input(
-            "Slide mode: [1] Passage slides (default) or [2] Individual verse per slide? [1/2]: "
-        ).strip()
-        if choice == "2":
-            args.per_verse = True
-            if args.max_chars == 180:
-                args.max_chars = 10000
+    # 1. References & dates
+    print("--- 1. References & Dates ---")
+    src_choice = input(
+        "Source: [1] Type references (default) or [2] Load TSV/text file [1/2]: "
+    ).strip()
+    is_single_set = True
+    if src_choice == "2":
+        is_single_set = False
+        while True:
+            file_path = (
+                input("Path to TSV or text file: ").strip().strip('"').strip("'")
+            )
+            if file_path and Path(file_path).expanduser().is_file():
+                args.file = file_path
+                break
+            print("File not found. Please enter a valid path.")
 
-    if not args.file and not args.references:
-        src_choice = input(
-            "Reference source: [1] Type references now or [2] Load from a TSV/text file? [1/2]: "
+        inferred = args.year or infer_year(args.file)
+        yr_hint = str(inferred) if inferred else "prompt if needed"
+        year_input = input(f"Starting year for yearless dates [{yr_hint}]: ").strip()
+        if year_input:
+            if not re.fullmatch(r"(?:19|20)\d{2}", year_input):
+                raise ValueError("Starting year must be a 4-digit year (e.g. 2026).")
+            args.year = int(year_input)
+    else:
+        date_input = input(
+            "Service date (e.g. 2026-12-13 or 13-Dec) [undated]: "
         ).strip()
-        if src_choice == "2":
-            while True:
-                file_path = (
-                    input("Enter path to TSV or text file: ").strip().strip('"').strip("'")
+        active_date = None
+        if date_input:
+            parsed_d = parse_date(date_input)
+            if parsed_d is None:
+                raise ValueError(
+                    f"Could not parse date {date_input!r} (try YYYY-MM-DD or 13-Dec)."
                 )
-                if file_path and Path(file_path).expanduser().is_file():
-                    args.file = file_path
-                    break
-                print("File not found. Please enter a valid file path.")
-        else:
-            date_input = input(
-                "Optional service/set date (e.g. 2026-12-13 or 13-Dec, or press Enter for undated): "
-            ).strip()
-            active_date = None
-            if date_input:
-                parsed_d = parse_date(date_input)
-                if parsed_d is None:
-                    raise ValueError(
-                        f"Could not parse date {date_input!r} (try YYYY-MM-DD or 13-Dec)."
-                    )
-                if parsed_d[0] == "full":
-                    active_date = parsed_d[1]
-                else:
-                    _, month, day = parsed_d
-                    yr = args.year or prompt_start_year(f"date {date_input!r}")
-                    active_date = datetime(yr, month, day).strftime("%Y-%m-%d")
+            if parsed_d[0] == "full":
+                active_date = parsed_d[1]
+            else:
+                _, month, day = parsed_d
+                yr = args.year or prompt_start_year(f"date {date_input!r}")
+                active_date = datetime(yr, month, day).strftime("%Y-%m-%d")
 
-            print("Enter Bible references one per line (blank line when finished):")
-            entered = []
-            while True:
-                ref_line = input("  Reference: ").strip()
-                if not ref_line:
-                    break
-                entered.append((active_date, ref_line))
-            args._prompted_items = entered
+        print('Enter Bible references one per line (e.g. "John 3:16-18"; blank line to finish):')
+        entered = []
+        while True:
+            ref_line = input("  Reference: ").strip()
+            if not ref_line:
+                break
+            entered.append((active_date, ref_line))
+        args._prompted_items = entered
 
-    out_input = input(f"Type output folder or press Enter for default [{args.out}]: ").strip().strip('"').strip("'")
-    if out_input:
-        args.out = out_input
+    args.include_optional = _ask_yes_no(
+        "Include optional parenthetical verses (e.g. Luke 3:1-14 (15-20))",
+        default=args.include_optional,
+    )
+
+    # 2. Slide layout
+    print("\n--- 2. Slide Layout ---")
+    mode_default = "2" if args.per_verse else "1"
+    choice = input(
+        f"Slide grouping: [1] Passage slides or [2] One verse per slide [{mode_default}]: "
+    ).strip()
+    if choice == "2":
+        args.per_verse = True
+    elif choice == "1":
+        args.per_verse = False
 
     fs_input = input(f"Font size in pt [{args.font_size}]: ").strip()
     if fs_input:
@@ -1021,10 +1169,70 @@ def prompt_user_setup(args) -> None:
             raise ValueError("Font size must be a positive integer.")
         args.font_size = int(fs_input)
 
-    if not args.compile:
-        comp_input = input("Compile Typst output to PDF? [y/N]: ").strip().lower()
-        if comp_input in ("y", "yes"):
-            args.compile = True
+    cap_default = str(args.max_chars) if args.max_chars else "auto-fit to box"
+    cap_input = input(f"Max characters per slide [{cap_default}]: ").strip().lower()
+    if cap_input:
+        if cap_input in ("auto", "auto-fit", "none"):
+            args.max_chars = None
+        elif cap_input.isdigit() and int(cap_input) > 0:
+            args.max_chars = int(cap_input)
+        else:
+            raise ValueError("Max characters must be a positive integer or 'auto'.")
+
+    args.verse_numbers = _ask_yes_no("Show verse numbers", default=args.verse_numbers)
+    args.verse_per_line = _ask_yes_no(
+        "Start each verse on a new line", default=args.verse_per_line
+    )
+    args.no_ref_line = _ask_yes_no(
+        "Hide bottom reference label", default=args.no_ref_line
+    )
+
+    # 3. Typst & output
+    print("\n--- 3. Typst & Output ---")
+    kind_choices = "/".join(sorted(KINDS))
+    kind_input = input(
+        f"Typst reading type ({kind_choices}) [{args.kind or 'auto'}]: "
+    ).strip().lower()
+    if kind_input:
+        if kind_input == "auto":
+            args.kind = None
+        elif kind_input in KINDS:
+            args.kind = kind_input
+        else:
+            raise ValueError(f"Reading type must be one of: {kind_choices}, or 'auto'.")
+
+    lib_input = input(
+        f"Typst library path [{args.lib or 'auto'}]: "
+    ).strip().strip('"').strip("'")
+    if lib_input:
+        args.lib = lib_input
+
+    if is_single_set:
+        typst_out_input = input(
+            f"Custom .typ output path [{args.typst_out or '<out>/<date>/<date>.typ'}]: "
+        ).strip().strip('"').strip("'")
+        if typst_out_input:
+            args.typst_out = typst_out_input
+
+    args.compile = _ask_yes_no("Compile Typst files to PDF", default=args.compile)
+
+    out_input = input(f"Output folder [{args.out}]: ").strip().strip('"').strip("'")
+    if out_input:
+        args.out = out_input
+
+    args.overwrite = _ask_yes_no(
+        "Overwrite existing files", default=args.overwrite
+    )
+
+    delay_input = input(f"Request delay in seconds [{args.delay}]: ").strip()
+    if delay_input:
+        try:
+            delay_val = float(delay_input)
+        except ValueError:
+            raise ValueError("Delay must be a number (e.g. 2.0).") from None
+        if delay_val < 0:
+            raise ValueError("Delay cannot be negative.")
+        args.delay = delay_val
 
     print("====================================\n")
 
@@ -1038,7 +1246,9 @@ def main() -> None:
     )
     p.add_argument("references", nargs="*", help='e.g. "John 3:16-18" "Psalm 23"')
     p.add_argument(
-        "-f", "--file", help="TSV schedule file or text file with dates and Bible references (# for comments)"
+        "-f",
+        "--file",
+        help="TSV schedule file or text file with dates and Bible references (# for comments)",
     )
     p.add_argument(
         "-o",
@@ -1064,13 +1274,13 @@ def main() -> None:
         "--compile", action="store_true", help="compile generated Typst files to PDF"
     )
     p.add_argument(
-        "--max-chars",
-        type=int,
-        default=180,
-        help="approx. max characters per slide (default 180)",
+        "--font-size", type=int, default=120, help="slide font size in pt (default: 120)"
     )
     p.add_argument(
-        "--font-size", type=int, default=120, help="slide font size in pt (default 120)"
+        "--max-chars",
+        type=int,
+        default=None,
+        help="optional max character cap per slide (default: auto-fit to visible box)",
     )
     p.add_argument(
         "--per-verse",
@@ -1093,12 +1303,6 @@ def main() -> None:
         help="omit the reference label on each slide",
     )
     p.add_argument(
-        "--delay",
-        type=float,
-        default=2.0,
-        help="seconds to wait between requests (default 2)",
-    )
-    p.add_argument(
         "--year",
         type=int,
         help="year of the FIRST date in the file, for dates like 28-Nov (default: taken from file name)",
@@ -1107,6 +1311,12 @@ def main() -> None:
         "--include-optional",
         action="store_true",
         help="include optional verses written in parentheses, e.g. Luke 3:1-14 (15-20)",
+    )
+    p.add_argument(
+        "--delay",
+        type=float,
+        default=2.0,
+        help="seconds to wait between requests (default: 2.0)",
     )
     p.add_argument(
         "--overwrite",
@@ -1184,9 +1394,11 @@ def main() -> None:
             slides = build_slides(
                 book_name(shown_ref),
                 verses,
-                args.max_chars,
                 args.verse_numbers,
+                font_size=args.font_size,
+                max_chars=args.max_chars,
                 per_verse=args.per_verse,
+                verse_per_line=args.verse_per_line,
             )
             title = f"{date} {shown_ref}" if date else shown_ref
 
