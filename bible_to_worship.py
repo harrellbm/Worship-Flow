@@ -1,0 +1,1237 @@
+#!/usr/bin/env python3
+"""
+bible_to_worship.py
+
+Takes Bible references (via CLI arguments, TSV schedule, text file, stdin, or
+interactive prompts), pulls the ESV text from BibleGateway, and outputs per
+service/date or reference set:
+  * FreeShow show files (.show, JSON) in <out>/freeshow/
+  * Plain text files (.txt) in <out>/text/
+  * Self-contained Typst worship documents (.typ) in <out>/typst/ (with unused
+    library functions and extra library comments/docs stripped, plus optional
+    compiled PDFs with --compile)
+
+Examples
+--------
+    python bible_to_worship.py --file yaag_2026_2027.tsv --out ./services
+    python bible_to_worship.py --file references.txt --out ./services --compile
+    python bible_to_worship.py "John 3:16-18" "Psalm 23" --out ./out
+    python bible_to_worship.py --file advent3.txt --type epistle --compile
+    python bible_to_worship.py
+
+Install dependencies:
+    pip install requests beautifulsoup4
+    # Optional for --compile: typst CLI or `pip install typst`
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import io
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+import requests
+from bs4 import BeautifulSoup
+
+# --------------------------------------------------------------------------- #
+# BibleGateway & FreeShow constants
+# --------------------------------------------------------------------------- #
+BASE_URL = "https://www.biblegateway.com/passage/"
+VERSION = "ESV"
+ESV_COPYRIGHT = (
+    "Scripture quotations are from the ESV\u00ae Bible (The Holy Bible, English "
+    "Standard Version\u00ae), \u00a9 2001 by Crossway, a publishing ministry of "
+    "Good News Publishers. Used by permission. All rights reserved."
+)
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/124.0 Safari/537.36"
+)
+GROUP_COLOR = "#5825f5"
+SHOW_CATEGORY = "Scripture"
+
+READING_COLUMNS = (
+    "psalm",
+    "old testament reading",
+    "new testament reading",
+    "gospel",
+)
+
+STRIP_SELECTORS = (
+    "div.footnotes, div.crossrefs, sup.footnote, sup.crossreference, "
+    "sup.versenum, span.chapternum, h1, h2, h3, h4, a.full-chap-link, "
+    ".passage-other-trans"
+)
+
+SUPERSCRIPT = str.maketrans(
+    "0123456789", "\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079"
+)
+
+SPLITTERS = (
+    r"(?:(?<=[.!?])|(?<=[.!?][\u201d\u2019]))\s+",
+    r"(?<=[;:])\s+",
+    r"(?<=,)\s+",
+    r"\s+",
+)
+
+# --------------------------------------------------------------------------- #
+# Typst constants
+# --------------------------------------------------------------------------- #
+LIB_NAMES = ("worshipPlanning_v2.typ", "worshipPlanning.typ")
+
+KINDS = {
+    "ot": dict(fn="reading", label="Old Testament", leader="r", people="pe", resp=True),
+    "epistle": dict(fn="reading", label="Epistle", leader="r", people="pe", resp=True),
+    "gospel": dict(fn="gospel", label="Holy Gospel", leader="pa", people="pe", resp=True),
+    "psalm": dict(fn="reading", label="Psalm", leader="r", people="pe", resp=False),
+}
+
+OT_BOOKS = {
+    "genesis", "exodus", "leviticus", "numbers", "deuteronomy", "joshua", "judges",
+    "ruth", "1 samuel", "2 samuel", "1 kings", "2 kings", "1 chronicles",
+    "2 chronicles", "ezra", "nehemiah", "esther", "job", "proverbs", "ecclesiastes",
+    "song of solomon", "song of songs", "isaiah", "jeremiah", "lamentations",
+    "ezekiel", "daniel", "hosea", "joel", "amos", "obadiah", "jonah", "micah",
+    "nahum", "habakkuk", "zephaniah", "haggai", "zechariah", "malachi",
+}
+GOSPEL_BOOKS = {"matthew", "mark", "luke", "john"}
+PSALM_BOOKS = {"psalm", "psalms"}
+EPISTLE_BOOKS = {
+    "acts", "romans", "1 corinthians", "2 corinthians", "galatians", "ephesians",
+    "philippians", "colossians", "1 thessalonians", "2 thessalonians", "1 timothy",
+    "2 timothy", "titus", "philemon", "hebrews", "james", "1 peter", "2 peter",
+    "1 john", "2 john", "3 john", "jude", "revelation",
+}
+
+VERSIONS = {"ESV": "English Standard Version"}
+
+PAGE_SETUP = r'''#set page(
+        paper: "us-letter", 
+        numbering: (..nums) => 
+                  text(size: 11pt, baseline: -1.5pt, "\u{2720}  ") 
+                  + nums
+                    .pos()
+                    .map(str)
+                    .join(" of ") 
+                  + text(size: 11pt, baseline: -1.5pt, "  \u{2720}"),
+                )
+#set text(font: "Linux Libertine", lang: "en", size: 19pt)
+'''
+
+HEADER_RE = re.compile(
+    r"^(?:(?P<date>\d{4}-\d{2}-\d{2})\s+)?(?P<ref>.*?)(?:\s*\((?P<ver>[^)]+)\))?\s*$"
+)
+FILENAME_RE = re.compile(r"^(?P<date>\d{4}-\d{2}-\d{2})_(?P<seq>\d+)_")
+COPYRIGHT_RE = re.compile(r"^\s*Scripture quotations", re.IGNORECASE)
+GUIDE_RE = re.compile(r"(?ms)^// >>> USER GUIDE BEGIN.*?^// <<< USER GUIDE END[^\n]*\n?")
+BLOCK_COMMENT_RE = re.compile(r"/\*[\s\S]*?\*/")
+DOC_COMMENT_RE = re.compile(r"(?m)^[ \t]*///[^\n]*\n?")
+LINE_COMMENT_RE = re.compile(r"(?m)^[ \t]*//(?!\s*={4,})[^\n]*\n?")
+LET_DEF_RE = re.compile(r"(?m)^[ \t]*#let\s+([A-Za-z_][A-Za-z0-9_-]*)\b")
+_SPECIAL = re.compile(r"([\\#$*_`@<>\[\]~])")
+
+
+@dataclass
+class Passage:
+    path: Path
+    date: str
+    seq: int
+    ref: str
+    version: str
+    paragraphs: list[str] = field(default_factory=list)
+
+    @property
+    def book(self) -> str:
+        m = re.match(r"^(.+?)\s+\d", self.ref)
+        return m.group(1) if m else self.ref
+
+
+def warn(msg: str) -> None:
+    print(f"warning: {msg}", file=sys.stderr)
+
+
+# --------------------------------------------------------------------------- #
+# Fetching / parsing
+# --------------------------------------------------------------------------- #
+def clean(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def verse_key(span) -> tuple[int, int] | None:
+    for cls in span.get("class", []):
+        m = re.match(r"^[\w-]+?-(\d+)-(\d+)$", cls)
+        if m and cls != "text":
+            return int(m.group(1)), int(m.group(2))
+    return None
+
+
+def fetch_passage(session: requests.Session, reference: str):
+    resp = session.get(
+        BASE_URL, params={"search": reference, "version": VERSION}, timeout=30
+    )
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+
+    containers = soup.select("div.passage-text")
+    if not containers:
+        raise ValueError("no passage found (check the spelling of the reference)")
+
+    canonical = reference
+    for sel in (".passage-display-bcv", ".dropdown-display-text"):
+        el = soup.select_one(sel)
+        if el and clean(el.get_text()):
+            canonical = clean(el.get_text())
+            break
+
+    verses: dict[tuple[int, int], list[str]] = {}
+    for container in containers:
+        for el in container.select(STRIP_SELECTORS):
+            el.extract()
+        for br in container.find_all("br"):
+            br.replace_with(" ")
+        for el in container.select(".small-caps"):
+            el.replace_with(el.get_text().upper())
+
+        local: dict[tuple[int, int], list[str]] = {}
+        for span in container.select("span.text"):
+            key = verse_key(span)
+            if key is None:
+                continue
+            text = clean(span.get_text())
+            if text:
+                local.setdefault(key, []).append(text)
+        for key, parts in local.items():
+            verses.setdefault(key, parts)
+
+    if not verses:
+        raise ValueError("passage page contained no verses")
+
+    return canonical, [(ch, v, " ".join(parts)) for (ch, v), parts in verses.items()]
+
+
+# --------------------------------------------------------------------------- #
+# Slide building
+# --------------------------------------------------------------------------- #
+def split_text(text: str, limit: int, level: int = 0) -> list[str]:
+    if len(text) <= limit or level >= len(SPLITTERS):
+        return [text]
+    parts = re.split(SPLITTERS[level], text)
+    if len(parts) == 1:
+        return split_text(text, limit, level + 1)
+    out, cur = [], ""
+    for part in parts:
+        for piece in split_text(part, limit, level + 1):
+            candidate = f"{cur} {piece}" if cur else piece
+            if len(candidate) <= limit:
+                cur = candidate
+            else:
+                if cur:
+                    out.append(cur)
+                cur = piece
+    if cur:
+        out.append(cur)
+    return out
+
+
+def book_name(reference: str) -> str:
+    m = re.match(r"^((?:[123]\s)?[A-Za-z][A-Za-z\s]*?)\s+\d", reference)
+    return m.group(1) if m else reference
+
+
+def format_reference(book: str, verse_keys) -> str:
+    by_chapter: dict[int, list[int]] = {}
+    for ch, v in sorted(set(verse_keys)):
+        by_chapter.setdefault(ch, []).append(v)
+    parts = []
+    for ch, vs in by_chapter.items():
+        runs, start, prev = [], vs[0], vs[0]
+        for v in vs[1:] + [None]:
+            if v is not None and v == prev + 1:
+                prev = v
+                continue
+            runs.append(str(start) if start == prev else f"{start}\u2013{prev}")
+            start = prev = v
+        parts.append(f"{ch}:{', '.join(runs)}")
+    return f"{book} " + "; ".join(parts)
+
+
+def build_slides(book: str, verses, max_chars: int, show_numbers: bool, per_verse: bool = False):
+    if per_verse:
+        slides = []
+        for ch, v, text in verses:
+            num = str(v) if show_numbers else None
+            reserve = len(num) + 1 if num else 0
+            pieces = split_text(text, max(max_chars - reserve, 20))
+            for i, piece in enumerate(pieces):
+                seg = (ch, v, num if i == 0 else None, piece)
+                slides.append(
+                    {"label": format_reference(book, [(ch, v)]), "segments": [seg]}
+                )
+        return slides
+
+    segments = []
+    for ch, v, text in verses:
+        num = str(v) if show_numbers else None
+        reserve = len(num) + 1 if num else 0
+        for i, piece in enumerate(split_text(text, max(max_chars - reserve, 20))):
+            segments.append((ch, v, num if i == 0 else None, piece))
+
+    chunks, cur, size = [], [], 0
+    for seg in segments:
+        seg_len = len(seg[3]) + (len(seg[2]) + 1 if seg[2] else 0) + 1
+        if cur and size + seg_len > max_chars:
+            chunks.append(cur)
+            cur, size = [], 0
+        cur.append(seg)
+        size += seg_len
+    if cur:
+        chunks.append(cur)
+
+    return [
+        {"label": format_reference(book, [(s[0], s[1]) for s in c]), "segments": c}
+        for c in chunks
+    ]
+
+
+# --------------------------------------------------------------------------- #
+# FreeShow & plain text output
+# --------------------------------------------------------------------------- #
+def new_id() -> str:
+    return uuid.uuid4().hex[:11]
+
+
+def make_lines(segments, font_size: int, verse_per_line: bool):
+    num_style = f"font-size:{round(font_size * 0.55)}pt;vertical-align:super;"
+    txt_style = f"font-size:{font_size}pt;"
+    groups = [[s] for s in segments] if verse_per_line else [segments]
+    lines = []
+    for group in groups:
+        runs = []
+        for i, (_, _, num, text) in enumerate(group):
+            if num:
+                runs.append({"value": num + " ", "style": num_style})
+            tail = " " if i < len(group) - 1 else ""
+            runs.append({"value": text + tail, "style": txt_style})
+        lines.append({"align": "text-align:center;", "text": runs})
+    return lines
+
+
+def build_show(name: str, slides, args):
+    now = int(time.time() * 1000)
+    slide_defs, layout_slides = {}, []
+    ref_font_size = round(args.font_size * 0.6)
+
+    for s in slides:
+        items = [
+            {
+                "type": "text",
+                "lines": make_lines(s["segments"], args.font_size, args.verse_per_line),
+                "style": "top:70px;left:100px;height:790px;width:1720px;",
+                "align": "align-items:center;",
+            }
+        ]
+        if not args.no_ref_line:
+            items.append(
+                {
+                    "type": "text",
+                    "lines": [
+                        {
+                            "align": "text-align:right;",
+                            "text": [
+                                {
+                                    "value": f"{s['label']} ({VERSION})",
+                                    "style": f"font-size:{ref_font_size}pt;",
+                                }
+                            ],
+                        }
+                    ],
+                    "style": "top:900px;left:100px;height:120px;width:1720px;",
+                    "align": "align-items:center;",
+                }
+            )
+        sid = new_id()
+        slide_defs[sid] = {
+            "group": s["label"],
+            "color": GROUP_COLOR,
+            "settings": {},
+            "notes": "",
+            "items": items,
+        }
+        layout_slides.append({"id": sid})
+
+    layout_id = new_id()
+    return {
+        "name": name,
+        "category": SHOW_CATEGORY,
+        "settings": {"activeLayout": layout_id, "template": None},
+        "timestamps": {"created": now, "modified": now, "used": None},
+        "meta": {"title": name, "copyright": ESV_COPYRIGHT},
+        "slides": slide_defs,
+        "layouts": {
+            layout_id: {"name": "Default", "notes": "", "slides": layout_slides}
+        },
+        "media": {},
+    }
+
+
+def build_text(name: str, slides, verse_per_line: bool) -> str:
+    blocks = []
+    for s in slides:
+        pieces = []
+        for _, _, num, text in s["segments"]:
+            pieces.append(f"{num.translate(SUPERSCRIPT)} {text}" if num else text)
+        blocks.append(("\n" if verse_per_line else " ").join(pieces))
+    body = "\n\n".join(blocks)
+    return f"{name} ({VERSION})\n\n{body}\n\n{ESV_COPYRIGHT}\n"
+
+
+def passage_from_slides(
+    path: Path, date_key: str, seq: int, shown_ref: str, slides, verse_per_line: bool
+) -> Passage:
+    paragraphs = []
+    for s in slides:
+        pieces = []
+        for _, _, num, text in s["segments"]:
+            pieces.append(f"{num.translate(SUPERSCRIPT)} {text}" if num else text)
+        paragraphs.append(("\n" if verse_per_line else " ").join(pieces))
+    return Passage(
+        path=path,
+        date=date_key,
+        seq=seq,
+        ref=shown_ref,
+        version=VERSION,
+        paragraphs=paragraphs,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Typst parsing, pruning & generation
+# --------------------------------------------------------------------------- #
+def parse_passage_file(path: Path) -> Passage:
+    raw = path.read_text(encoding="utf-8-sig")
+    text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+
+    idx = next((i for i, l in enumerate(lines) if l.strip()), None)
+    if idx is None:
+        raise ValueError("file is empty")
+    m = HEADER_RE.match(lines[idx].strip())
+    if not m or not m.group("ref") or not re.search(r"\d", m.group("ref")):
+        raise ValueError(
+            f"can't read the first line {lines[idx]!r}; expected "
+            "'YYYY-MM-DD Book Chapter:Verses (ESV)'"
+        )
+
+    fm = FILENAME_RE.match(path.name)
+    date = m.group("date") or (fm.group("date") if fm else "undated")
+    seq = int(fm.group("seq")) if fm else 0
+    version = (m.group("ver") or "ESV").strip().upper()
+
+    body = "\n".join(lines[idx + 1 :])
+    paragraphs: list[str] = []
+    for block in re.split(r"\n\s*\n", body):
+        block = block.strip()
+        if not block:
+            continue
+        if COPYRIGHT_RE.match(block):
+            break
+        paragraphs.append("\n".join(l.strip() for l in block.split("\n") if l.strip()))
+    if not paragraphs:
+        raise ValueError("no scripture text found after the first line")
+
+    return Passage(path, date, seq, m.group("ref").strip(), version, paragraphs)
+
+
+def classify(book: str) -> str | None:
+    key = re.sub(r"[.\s]+", " ", book).strip().lower()
+    if key in GOSPEL_BOOKS:
+        return "gospel"
+    if key in PSALM_BOOKS:
+        return "psalm"
+    if key in EPISTLE_BOOKS:
+        return "epistle"
+    if key in OT_BOOKS:
+        return "ot"
+    return None
+
+
+def esc(line: str) -> str:
+    line = _SPECIAL.sub(r"\\\1", line)
+    line = line.replace("//", "/\\/")
+    line = re.sub(r"^(\s*)([=+\-/])", r"\1\\\2", line)
+    line = re.sub(r"^(\d+)\.", r"\1\\.", line)
+    return line
+
+
+def ref_markup(ref: str) -> str:
+    m = re.match(r"^(?P<bc>.+?\s\d+)(?P<rest>.*)$", ref)
+    if not m:
+        return esc(ref) + "#h(0pt)#h(0pt)"
+    bc, rest = esc(m.group("bc")), m.group("rest").strip()
+    if not rest:
+        return f"{bc}#h(0pt)#h(0pt)"
+    if rest.startswith(":"):
+        return f"{bc}:#[{esc(rest[1:].strip())}]"
+    return f"{bc}#[{esc(rest)}]#h(0pt)"
+
+
+def bool_(b: bool) -> str:
+    return "true" if b else "false"
+
+
+def render_block(p: Passage, kind: str, last: bool) -> str:
+    k = KINDS[kind]
+    page_bk = bool_(not last)
+    if k["fn"] == "gospel":
+        call = (
+            f'#gospel(type:"{k["label"]}", intro:true, leader:"{k["leader"]}", '
+            f'people:"{k["people"]}", resp:{bool_(k["resp"])}, pageBk: {page_bk})['
+        )
+    else:
+        call = (
+            f'#reading(type: "{k["label"]}", intro: true, resp: {bool_(k["resp"])}, '
+            f'leader:"{k["leader"]}", people:"{k["people"]}", pageBk:{page_bk})['
+        )
+
+    body = "\n\n".join(
+        "\n".join(esc(l) for l in para.split("\n")) for para in p.paragraphs
+    )
+    return f"{call}\n{ref_markup(p.ref)}\n \n{VERSIONS['ESV']}\n{body}\n]\n"
+
+
+def strip_extra_comments(src: str) -> str:
+    """Remove user guide blocks, doc comments, block comments, and extra line comments."""
+    cleaned = GUIDE_RE.sub("", src)
+    cleaned = BLOCK_COMMENT_RE.sub("", cleaned)
+    cleaned = DOC_COMMENT_RE.sub("", cleaned)
+    cleaned = LINE_COMMENT_RE.sub("", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def _extract_let_blocks(src: str) -> list[tuple[str | None, str]]:
+    """
+    Split `src` into ordered chunks `(defined_name_or_None, chunk_text)`.
+    Top-level `#let <name>` definitions run until the next top-level `#let`
+    or top-level `#set` / `#show` / `#import` / `#include` directive.
+    """
+    lines = src.splitlines(keepends=True)
+    chunks: list[tuple[str | None, str]] = []
+    cur_name: str | None = None
+    cur_lines: list[str] = []
+
+    def flush() -> None:
+        if cur_lines:
+            chunks.append((cur_name, "".join(cur_lines)))
+
+    for line in lines:
+        stripped = line.lstrip()
+        is_top_directive = (
+            not line.startswith((" ", "\t"))
+            and re.match(r"^#(?:let|set|show|import|include)\b", stripped) is not None
+        )
+        if is_top_directive:
+            flush()
+            cur_lines = [line]
+            m = re.match(r"^#let\s+([A-Za-z_][A-Za-z0-9_-]*)\b", stripped)
+            cur_name = m.group(1) if m else None
+        else:
+            cur_lines.append(line)
+
+    flush()
+    return chunks
+
+
+def prune_typst_library(lib_text: str, seed_body: str) -> str:
+    """
+    Strip comments/docs from `lib_text` and drop `#let` definitions that are
+    neither used in `seed_body` nor transitively required by used definitions.
+    """
+    cleaned_lib = strip_extra_comments(lib_text)
+    chunks = _extract_let_blocks(cleaned_lib)
+
+    defs: dict[str, str] = {
+        name: block for name, block in chunks if name is not None
+    }
+    if not defs:
+        return cleaned_lib
+
+    used_names: set[str] = set()
+    queue: list[str] = [seed_body]
+
+    for entry in ("reading", "gospel"):
+        if entry in defs and entry not in used_names:
+            used_names.add(entry)
+            queue.append(defs[entry])
+
+    while queue:
+        text = queue.pop()
+        for name, block in defs.items():
+            if name in used_names:
+                continue
+            if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])", text):
+                used_names.add(name)
+                queue.append(block)
+
+    pruned_chunks: list[str] = []
+    for name, block in chunks:
+        if name is not None and name not in used_names:
+            continue
+        pruned_chunks.append(block.strip("\n"))
+
+    result = "\n\n".join(part for part in pruned_chunks if part.strip())
+    return re.sub(r"\n{3,}", "\n\n", result).strip()
+
+
+def build_document(
+    passages: list[Passage], lib_name: str, lib_text: str, kind_override: str | None
+) -> str:
+    rendered_blocks: list[str] = []
+    for i, p in enumerate(passages):
+        kind = kind_override or classify(p.book)
+        if kind is None:
+            warn(
+                f"{p.path.name}: unrecognised book {p.book!r}; using Old Testament "
+                "(override with --type)"
+            )
+            kind = "ot"
+        if p.version != "ESV":
+            warn(
+                f"{p.path.name}: version {p.version} - the library only recognises "
+                "'English Standard Version', so the title line may render oddly"
+            )
+        rendered_blocks.append(
+            f"// {p.ref}  [{KINDS[kind]['label']}]\n"
+            + render_block(p, kind, last=(i == len(passages) - 1))
+        )
+
+    seed_body = PAGE_SETUP + "\n" + "\n".join(rendered_blocks)
+    pruned_lib = prune_typst_library(lib_text, seed_body)
+
+    out = [
+        f"// Generated by bible_to_worship.py - service date {passages[0].date}",
+        "// Sources: " + ", ".join(p.path.name for p in passages),
+        "",
+        f"// ===== {lib_name} (pruned & inlined) =====",
+        pruned_lib,
+        f"// ===== end {lib_name} =====",
+        "",
+        seed_body.rstrip("\n"),
+    ]
+    return "\n".join(out) + "\n"
+
+
+def find_lib(arg: str | None) -> Path:
+    here = Path(__file__).resolve().parent
+    candidates = (
+        [Path(arg)]
+        if arg
+        else [d / n for n in LIB_NAMES for d in (here, Path.cwd())]
+    )
+    for c in candidates:
+        if c.is_file():
+            return c
+    raise FileNotFoundError(
+        f"can't find {' or '.join(LIB_NAMES)} (looked next to the script and in "
+        "the current folder); pass --lib PATH"
+    )
+
+
+def compile_typst(typ: Path) -> None:
+    exe = shutil.which("typst")
+    if exe:
+        subprocess.run([exe, "compile", str(typ)], check=True)
+        return
+    try:
+        import typst  # type: ignore
+    except ImportError:
+        raise RuntimeError(
+            "--compile needs the typst CLI or `pip install typst`"
+        ) from None
+    typst.compile(str(typ), output=str(typ.with_suffix(".pdf")))
+
+
+# --------------------------------------------------------------------------- #
+# Date, TSV, text & lectionary cleanup
+# --------------------------------------------------------------------------- #
+def slugify(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9-]+", "_", text).strip("_-") or "passage"
+
+
+MONTHS: dict[str, int] = {}
+for _i, _name in enumerate(
+    (
+        "january", "february", "march", "april", "may", "june", "july",
+        "august", "september", "october", "november", "december",
+    ),
+    1,
+):
+    MONTHS[_name] = MONTHS[_name[:3]] = _i
+MONTHS["sept"] = 9
+
+DATE_FORMATS = (
+    "%Y-%m-%d", "%Y/%m/%d", "%m/%d/%Y", "%m-%d-%Y", "%m/%d/%y",
+    "%B %d, %Y", "%b %d, %Y", "%B %d %Y", "%b %d %Y",
+    "%d %B %Y", "%d %b %Y", "%b. %d, %Y",
+)
+DAY_FIRST = re.compile(r"^(\d{1,2})(?:st|nd|rd|th)?[-/\s]+([A-Za-z]+)\.?$")
+MONTH_FIRST = re.compile(r"^([A-Za-z]+)\.?[-/\s]+(\d{1,2})(?:st|nd|rd|th)?$")
+LOOKS_NUMERIC_DATE = re.compile(r"^\d{1,4}[/.-]\d{1,2}([/.-]\d{1,4})?$")
+
+
+def parse_date(line: str):
+    text = re.sub(r"\s+", " ", line.strip().rstrip(","))
+    for fmt in DATE_FORMATS:
+        try:
+            return ("full", datetime.strptime(text, fmt).strftime("%Y-%m-%d"))
+        except ValueError:
+            continue
+    m = DAY_FIRST.match(text)
+    if m:
+        day, word = int(m.group(1)), m.group(2)
+    else:
+        m = MONTH_FIRST.match(text)
+        word, day = (m.group(1), int(m.group(2))) if m else (None, None)
+    if word and word.lower() in MONTHS:
+        return ("partial", MONTHS[word.lower()], day)
+    if LOOKS_NUMERIC_DATE.match(text):
+        raise ValueError(f"unrecognized date: {line.strip()!r} (try YYYY-MM-DD)")
+    return None
+
+
+def prompt_start_year(context_label: str) -> int:
+    while True:
+        raw = input(
+            f"No year found for {context_label}. Enter the starting year (e.g. {datetime.now().year}): "
+        ).strip()
+        if re.fullmatch(r"(?:19|20)\d{2}", raw):
+            return int(raw)
+        print("Please enter a valid 4-digit year (e.g. 2026).")
+
+
+def parse_reference_lines(
+    lines, source: str = "input", start_year: int | None = None, interactive_year: bool = False
+):
+    items, current_date, year, prev = [], None, start_year, None
+    for n, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            parsed = parse_date(line)
+            if parsed and parsed[0] == "full":
+                current_date = parsed[1]
+                year, month, day = map(int, current_date.split("-"))
+                prev = (month, day)
+            elif parsed:
+                _, month, day = parsed
+                if year is None:
+                    if interactive_year and sys.stdin.isatty():
+                        year = prompt_start_year(f"{source} (date {line!r})")
+                    else:
+                        raise ValueError(
+                            f"date {line!r} has no year (use --year, or put the year in the file name)"
+                        )
+                if prev is not None and (month, day) < prev:
+                    year += 1
+                prev = (month, day)
+                current_date = datetime(year, month, day).strftime("%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError(f"{source}, line {n}: {exc}") from None
+        if not parsed:
+            items.append((current_date, line))
+    return items
+
+
+def is_tsv_content(path: str, text: str) -> bool:
+    if Path(path).suffix.lower() == ".tsv":
+        return True
+    first_line = next(
+        (ln for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")), ""
+    )
+    if "\t" not in first_line:
+        return False
+    headers = {h.strip().lower() for h in first_line.split("\t")}
+    return "date" in headers and any(col in headers for col in READING_COLUMNS)
+
+
+def parse_reference_tsv(
+    text: str, source: str = "input", start_year: int | None = None, interactive_year: bool = False
+):
+    non_comment_lines = [
+        ln for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")
+    ]
+    if not non_comment_lines:
+        return []
+
+    reader = csv.DictReader(io.StringIO("\n".join(non_comment_lines)), delimiter="\t")
+    if not reader.fieldnames:
+        raise ValueError(f"{source}: missing TSV header row")
+
+    normalized_fields = {(fn or "").strip().lower(): fn for fn in reader.fieldnames}
+    if "date" not in normalized_fields:
+        raise ValueError(f"{source}: TSV file must include a 'date' column")
+
+    available_reading_cols = [
+        normalized_fields[col] for col in READING_COLUMNS if col in normalized_fields
+    ]
+    if not available_reading_cols:
+        raise ValueError(
+            f"{source}: TSV file must include at least one reading column "
+            f"({', '.join(READING_COLUMNS)})"
+        )
+
+    items, year, prev = [], start_year, None
+    for row_num, row in enumerate(reader, 2):
+        raw_date = (row.get(normalized_fields["date"]) or "").strip()
+        row_date = None
+        if raw_date:
+            try:
+                parsed = parse_date(raw_date)
+                if parsed is None:
+                    raise ValueError(f"unrecognized date: {raw_date!r}")
+                if parsed[0] == "full":
+                    row_date = parsed[1]
+                    y, m, d = map(int, row_date.split("-"))
+                    year, prev = y, (m, d)
+                else:
+                    _, m, d = parsed
+                    if year is None:
+                        if interactive_year and sys.stdin.isatty():
+                            year = prompt_start_year(f"{source} (date {raw_date!r})")
+                        else:
+                            raise ValueError(
+                                f"date {raw_date!r} has no year (use --year, or put the year in the file name)"
+                            )
+                    if prev is not None and (m, d) < prev:
+                        year += 1
+                    prev = (m, d)
+                    row_date = datetime(year, m, d).strftime("%Y-%m-%d")
+            except ValueError as exc:
+                raise ValueError(f"{source}, row {row_num}: {exc}") from None
+
+        for col_name in available_reading_cols:
+            cell = (row.get(col_name) or "").strip()
+            if not cell:
+                continue
+            for part in re.split(r"\s*/\s*", cell):
+                ref = part.strip()
+                if ref:
+                    items.append((row_date, ref))
+
+    return items
+
+
+BOOK_REST = re.compile(r"^((?:[1-3]\s)?[A-Za-z][A-Za-z\s]*?)\s+(\d.*)$")
+PAREN = re.compile(r"\(([^)]*)\)")
+TOKEN_FIRST = re.compile(r"^(\d+):(\d+)(?:-(\d+))?$")
+TOKEN_NEXT = re.compile(r"^(\d+)(?:-(\d+))?$")
+
+
+def _antiphon_start(book: str, rest: str, groups) -> int | None:
+    if book.lower() not in ("psalm", "psalms") or not groups:
+        return None
+    last = groups[-1]
+    if rest[last.end() :].strip():
+        return None
+    prefix = rest[: last.start()]
+    if len(groups) > 1 or ":" not in prefix:
+        return last.start()
+    first = re.match(r"\d+", last.group(1).strip())
+    if first and int(first.group()) == int(re.findall(r"\d+", prefix)[-1]) + 1:
+        return None
+    return last.start()
+
+
+def _merge_ranges(tokens: list[str]) -> str | None:
+    m = TOKEN_FIRST.match(tokens[0])
+    if not m:
+        return None
+    chapter = m.group(1)
+    ranges = [(int(m.group(2)), int(m.group(3) or m.group(2)))]
+    for tok in tokens[1:]:
+        m = TOKEN_NEXT.match(tok)
+        if not m:
+            return None
+        ranges.append((int(m.group(1)), int(m.group(2) or m.group(1))))
+    merged = [ranges[0]]
+    for start, end in ranges[1:]:
+        if start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return chapter + ":" + ", ".join(
+        str(a) if a == b else f"{a}-{b}" for a, b in merged
+    )
+
+
+def clean_reference(ref: str, include_optional: bool = False) -> str:
+    ref = re.sub(r"\s+", " ", ref).strip()
+    m = BOOK_REST.match(ref)
+    if not m:
+        return ref
+    book, rest = m.groups()
+
+    antiphon = _antiphon_start(book, rest, list(PAREN.finditer(rest)))
+
+    def repl(mo):
+        if mo.start() == antiphon or not include_optional:
+            return " "
+        return f" {mo.group(1)} "
+
+    rest = PAREN.sub(repl, rest)
+    rest = re.sub(r"(?<=\d)[a-d](?![A-Za-z])", "", rest)
+    rest = re.sub(r"\s*-+\s*", "-", rest)
+    rest = re.sub(r"(\d+):\s+(?=\d+:)", "", rest)
+    rest = re.sub(r":\s+", ":", rest)
+    tokens = [t for t in re.split(r"[,;\s]+", rest.strip(" :;,")) if t]
+    if not tokens:
+        return book
+
+    groups: list[list[str]] = []
+    for tok in tokens:
+        if ":" in tok or not groups:
+            groups.append([tok])
+        else:
+            groups[-1].append(tok)
+    parts = [_merge_ranges(g) or ", ".join(g) for g in groups]
+    return f"{book} " + "; ".join(parts)
+
+
+def infer_year(path: str) -> int | None:
+    m = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", Path(path).stem)
+    return int(m.group(1)) if m else None
+
+
+def collect_references(args) -> list[tuple[str | None, str]]:
+    items = list(getattr(args, "_prompted_items", []))
+    items += [(None, ref) for ref in args.references]
+    start_year = args.year
+    if args.file:
+        if start_year is None:
+            start_year = infer_year(args.file)
+            if start_year:
+                print(
+                    f"Using {start_year} as the year of the first date "
+                    "(from the file name; override with --year)."
+                )
+        text = Path(args.file).read_text(encoding="utf-8-sig")
+        before = len(items)
+        if is_tsv_content(args.file, text):
+            items += parse_reference_tsv(
+                text, args.file, start_year, interactive_year=True
+            )
+        else:
+            items += parse_reference_lines(
+                text.splitlines(), args.file, start_year, interactive_year=True
+            )
+        print(f"Read {len(items) - before} references from {args.file}")
+        print(
+            f"First date: {items[0][0] if items else 'none'} "
+            f"First reference: {items[0][1] if items else 'none'}"
+        )
+        print(
+            f"Last date: {items[-1][0] if items else 'none'} "
+            f"Last reference: {items[-1][1] if items else 'none'}"
+        )
+    if not items and not sys.stdin.isatty():
+        stdin_text = sys.stdin.read()
+        if is_tsv_content("stdin", stdin_text):
+            items += parse_reference_tsv(stdin_text, "stdin", start_year)
+        else:
+            items += parse_reference_lines(stdin_text.splitlines(), "stdin", start_year)
+    return items
+
+
+def prompt_user_setup(args) -> None:
+    print("\n=== FreeShow + Typst Bible Setup ===")
+
+    if not args.per_verse:
+        choice = input(
+            "Slide mode: [1] Passage slides (default) or [2] Individual verse per slide? [1/2]: "
+        ).strip()
+        if choice == "2":
+            args.per_verse = True
+            if args.max_chars == 180:
+                args.max_chars = 10000
+
+    if not args.file and not args.references:
+        src_choice = input(
+            "Reference source: [1] Type references now or [2] Load from a TSV/text file? [1/2]: "
+        ).strip()
+        if src_choice == "2":
+            while True:
+                file_path = (
+                    input("Enter path to TSV or text file: ").strip().strip('"').strip("'")
+                )
+                if file_path and Path(file_path).is_file():
+                    args.file = file_path
+                    break
+                print("File not found. Please enter a valid file path.")
+        else:
+            date_input = input(
+                "Optional service/set date (e.g. 2026-12-13 or 13-Dec, or press Enter for undated): "
+            ).strip()
+            active_date = None
+            if date_input:
+                parsed_d = parse_date(date_input)
+                if parsed_d is None:
+                    raise ValueError(
+                        f"Could not parse date {date_input!r} (try YYYY-MM-DD or 13-Dec)."
+                    )
+                if parsed_d[0] == "full":
+                    active_date = parsed_d[1]
+                else:
+                    _, month, day = parsed_d
+                    yr = args.year or prompt_start_year(f"date {date_input!r}")
+                    active_date = datetime(yr, month, day).strftime("%Y-%m-%d")
+
+            print("Enter Bible references one per line (blank line when finished):")
+            entered = []
+            while True:
+                ref_line = input("  Reference: ").strip()
+                if not ref_line:
+                    break
+                entered.append((active_date, ref_line))
+            args._prompted_items = entered
+
+    out_input = input(f"Output folder [{args.out}]: ").strip().strip('"').strip("'")
+    if out_input:
+        args.out = out_input
+
+    fs_input = input(f"Font size in pt [{args.font_size}]: ").strip()
+    if fs_input:
+        if not fs_input.isdigit() or int(fs_input) <= 0:
+            raise ValueError("Font size must be a positive integer.")
+        args.font_size = int(fs_input)
+
+    if not args.compile:
+        comp_input = input("Compile Typst output to PDF? [y/N]: ").strip().lower()
+        if comp_input in ("y", "yes"):
+            args.compile = True
+
+    print("====================================\n")
+
+
+# --------------------------------------------------------------------------- #
+# Main workflow
+# --------------------------------------------------------------------------- #
+def main() -> None:
+    p = argparse.ArgumentParser(
+        description="Bible references -> FreeShow shows + text files + Typst documents (ESV via BibleGateway)"
+    )
+    p.add_argument("references", nargs="*", help='e.g. "John 3:16-18" "Psalm 23"')
+    p.add_argument(
+        "-f", "--file", help="TSV schedule file or text file with dates and Bible references (# for comments)"
+    )
+    p.add_argument("-o", "--out", default="output", help="output root folder (default: ./output)")
+    p.add_argument(
+        "--typst-out",
+        help="custom output .typ path (only when all inputs share one service date or 'undated')",
+    )
+    p.add_argument(
+        "--lib",
+        help="path to the Typst library (default: worshipPlanning_v2.typ next to this script, else worshipPlanning.typ)",
+    )
+    p.add_argument(
+        "--type",
+        choices=sorted(KINDS),
+        dest="kind",
+        help="force the Typst reading type for every passage",
+    )
+    p.add_argument(
+        "--compile", action="store_true", help="compile generated Typst files to PDF"
+    )
+    p.add_argument(
+        "--max-chars",
+        type=int,
+        default=180,
+        help="approx. max characters per slide (default 180)",
+    )
+    p.add_argument(
+        "--font-size", type=int, default=120, help="slide font size in pt (default 120)"
+    )
+    p.add_argument(
+        "--per-verse",
+        action="store_true",
+        help="create an individual slide for each verse",
+    )
+    p.add_argument(
+        "--verse-numbers",
+        action="store_true",
+        help="include verse numbers (omitted by default)",
+    )
+    p.add_argument(
+        "--verse-per-line",
+        action="store_true",
+        help="put each verse on its own line",
+    )
+    p.add_argument(
+        "--no-ref-line",
+        action="store_true",
+        help="omit the reference label on each slide",
+    )
+    p.add_argument(
+        "--delay",
+        type=float,
+        default=2.0,
+        help="seconds to wait between requests (default 2)",
+    )
+    p.add_argument(
+        "--year",
+        type=int,
+        help="year of the FIRST date in the file, for dates like 28-Nov (default: taken from file name)",
+    )
+    p.add_argument(
+        "--include-optional",
+        action="store_true",
+        help="include optional verses written in parentheses, e.g. Luke 3:1-14 (15-20)",
+    )
+    p.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="regenerate existing .show and .txt files (default: skip them to resume)",
+    )
+    args = p.parse_args()
+
+    try:
+        if sys.stdin.isatty() and not args.file and not args.references:
+            prompt_user_setup(args)
+        items = collect_references(args)
+        if not items:
+            p.error("no references given")
+        lib_path = find_lib(args.lib)
+        lib_text = lib_path.read_text(encoding="utf-8-sig")
+    except (ValueError, OSError, FileNotFoundError) as exc:
+        p.error(str(exc))
+
+    out = Path(args.out)
+    show_dir, text_dir, typst_dir = out / "freeshow", out / "text", out / "typst"
+    show_dir.mkdir(parents=True, exist_ok=True)
+    text_dir.mkdir(parents=True, exist_ok=True)
+    typst_dir.mkdir(parents=True, exist_ok=True)
+
+    session = requests.Session()
+    session.headers.update(
+        {"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"}
+    )
+
+    failures: list[str] = []
+    used_stems: set[str] = set()
+    seq_counts: dict[str | None, int] = {}
+    fetched = False
+    passages_by_group: dict[str, list[Passage]] = defaultdict(list)
+
+    for date, raw_ref in items:
+        ref = clean_reference(raw_ref, args.include_optional)
+        label = f"{date} {ref}" if date else ref
+        if ref != raw_ref:
+            label += f"   [from: {raw_ref}]"
+
+        seq_counts[date] = seq_counts.get(date, 0) + 1
+        seq_num = seq_counts[date]
+        stem = "_".join(
+            [date, f"{seq_num:02d}", slugify(ref)] if date else [slugify(ref)]
+        )
+        base, n = stem, 2
+        while stem in used_stems:
+            stem, n = f"{base}_{n}", n + 1
+        used_stems.add(stem)
+
+        show_path = show_dir / f"{stem}.show"
+        text_path = text_dir / f"{stem}.txt"
+        group_key = date or "undated"
+
+        if show_path.exists() and text_path.exists() and not args.overwrite:
+            print(f"- {label}: already exists, skipped")
+            try:
+                p_item = parse_passage_file(text_path)
+                p_item.date = group_key
+                p_item.seq = seq_num
+                passages_by_group[group_key].append(p_item)
+            except Exception as exc:
+                warn(f"could not parse existing {text_path.name} for Typst: {exc}")
+            continue
+
+        if fetched:
+            time.sleep(args.delay)
+        fetched = True
+
+        try:
+            canonical, verses = fetch_passage(session, ref)
+            shown_ref = ref if re.search(r"[,;]", ref) else canonical
+            slides = build_slides(
+                book_name(shown_ref),
+                verses,
+                args.max_chars,
+                args.verse_numbers,
+                per_verse=args.per_verse,
+            )
+            title = f"{date} {shown_ref}" if date else shown_ref
+
+            show = build_show(title, slides, args)
+            with open(show_path, "w", encoding="utf-8") as fh:
+                json.dump(show, fh, ensure_ascii=False, indent=2)
+
+            text = build_text(title, slides, args.verse_per_line)
+            text_path.write_text(text, encoding="utf-8")
+
+            p_item = passage_from_slides(
+                text_path, group_key, seq_num, shown_ref, slides, args.verse_per_line
+            )
+            passages_by_group[group_key].append(p_item)
+
+            print(f"\u2713 {label}: {len(verses)} verses -> {len(slides)} slides ({stem})")
+        except Exception as exc:
+            failures.append(label)
+            print(f"\u2717 {label}: {exc}", file=sys.stderr)
+
+    if args.typst_out and len(passages_by_group) > 1:
+        p.error(
+            "inputs span several dates/sets; drop --typst-out to write one <date>.typ per set"
+        )
+
+    for group_key, group_passages in passages_by_group.items():
+        group_passages.sort(key=lambda item: (item.seq, item.path.name))
+        typ_target = (
+            Path(args.typst_out)
+            if args.typst_out
+            else typst_dir / f"{group_key}.typ"
+        )
+        typ_target.parent.mkdir(parents=True, exist_ok=True)
+        typ_target.write_text(
+            build_document(group_passages, lib_path.name, lib_text, args.kind),
+            encoding="utf-8",
+        )
+        refs_summary = "; ".join(item.ref for item in group_passages)
+        print(
+            f"wrote {typ_target}  ({len(group_passages)} reading"
+            f"{'s' if len(group_passages) != 1 else ''}: {refs_summary})"
+        )
+        if args.compile:
+            try:
+                compile_typst(typ_target)
+                print(f"compiled {typ_target.with_suffix('.pdf')}")
+            except Exception as exc:
+                failures.append(f"compile {typ_target.name}")
+                print(f"\u2717 compile {typ_target.name}: {exc}", file=sys.stderr)
+
+    print(f"\nDone. Output in {out.resolve()}")
+    if failures:
+        print("Failed: " + "; ".join(failures), file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
