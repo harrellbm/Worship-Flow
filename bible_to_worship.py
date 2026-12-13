@@ -1120,6 +1120,11 @@ def prompt_user_setup(args) -> None:
             if not re.fullmatch(r"(?:19|20)\d{2}", year_input):
                 raise ValueError("Starting year must be a 4-digit year (e.g. 2026).")
             args.year = int(year_input)
+
+        args.include_optional = _ask_yes_no(
+            "Include optional parenthetical verses (e.g. Luke 3:1-14 (15-20))",
+            default=args.include_optional,
+        )
     else:
         date_input = input(
             "Service date (e.g. 2026-12-13 or 13-Dec) [undated]: "
@@ -1146,11 +1151,6 @@ def prompt_user_setup(args) -> None:
                 break
             entered.append((active_date, ref_line))
         args._prompted_items = entered
-
-    args.include_optional = _ask_yes_no(
-        "Include optional parenthetical verses (e.g. Luke 3:1-14 (15-20))",
-        default=args.include_optional,
-    )
 
     # 2. Slide layout
     print("\n--- 2. Slide Layout ---")
