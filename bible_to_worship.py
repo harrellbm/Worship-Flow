@@ -86,10 +86,12 @@ GROUP_COLOR = "#5825f5"
 SHOW_CATEGORY = "Scripture"
 
 # Visible FreeShow main text box geometry (px)
-TEXT_BOX_TOP = 70
+TEXT_BOX_TOP = 50
 TEXT_BOX_LEFT = 100
 TEXT_BOX_WIDTH = 1720
-TEXT_BOX_HEIGHT = 790
+TEXT_BOX_HEIGHT = 820
+MIN_LINES_PER_SLIDE = 5
+MIN_TAIL_CHARS = 10
 
 READING_COLUMNS = (
     "psalm",
@@ -305,13 +307,13 @@ def slide_capacity(font_size: int, max_chars: int | None) -> tuple[int, int, int
     """
     safe_font = max(font_size, 12)
     px_per_pt = 96.0 / 72.0
-    line_height_px = safe_font * px_per_pt * 1.32
-    max_lines = max(1, int(TEXT_BOX_HEIGHT // line_height_px))
+    line_height_px = safe_font * px_per_pt * 1.05
+    max_lines = max(MIN_LINES_PER_SLIDE, int(TEXT_BOX_HEIGHT // line_height_px))
 
-    avg_char_width_px = safe_font * px_per_pt * 0.46
-    chars_per_line = max(12, int(TEXT_BOX_WIDTH // avg_char_width_px))
+    avg_char_width_px = safe_font * px_per_pt * 0.31
+    chars_per_line = max(24, int(TEXT_BOX_WIDTH // avg_char_width_px))
 
-    box_char_budget = max(24, max_lines * chars_per_line)
+    box_char_budget = max_lines * chars_per_line
     effective_limit = (
         min(max_chars, box_char_budget) if max_chars and max_chars > 0 else box_char_budget
     )
@@ -327,15 +329,29 @@ def _segment_lines_needed(seg, chars_per_line: int) -> int:
     return max(1, math.ceil(_segment_display_len(seg) / max(chars_per_line, 1)))
 
 
-def _split_segment_to_limit(seg, max_seg_chars: int):
+def _segments_lines_used(segs: list, chars_per_line: int, verse_per_line: bool) -> int:
+    if not segs:
+        return 0
+    if verse_per_line:
+        return sum(_segment_lines_needed(s, chars_per_line) for s in segs)
+    total_chars = sum(_segment_display_len(s) for s in segs) + max(0, len(segs) - 1)
+    return max(1, math.ceil(total_chars / max(chars_per_line, 1)))
+
+
+def _split_segment_to_limit(seg, max_slide_chars: int):
     ch, v, num, text = seg
     reserve = len(num) + 1 if num else 0
-    piece_limit = max(max_seg_chars - reserve, 12)
-    if _segment_display_len(seg) <= max_seg_chars:
+    piece_limit = max(max_slide_chars - reserve, 24)
+    if _segment_display_len(seg) <= max_slide_chars:
         return [seg]
+    pieces = split_text(text, piece_limit)
+    if len(pieces) > 1 and len(pieces[-1]) < MIN_TAIL_CHARS:
+        combined_last = f"{pieces[-2]} {pieces[-1]}"
+        if len(combined_last) <= piece_limit:
+            pieces = pieces[:-2] + [combined_last]
     return [
         (ch, v, num if i == 0 else None, piece)
-        for i, piece in enumerate(split_text(text, piece_limit))
+        for i, piece in enumerate(pieces)
     ]
 
 
@@ -357,11 +373,32 @@ def _fits_in_slide(
     if total_chars > max_slide_chars:
         return False
 
-    if verse_per_line:
-        lines_used = sum(_segment_lines_needed(s, chars_per_line) for s in trial)
-    else:
-        lines_used = max(1, math.ceil(total_chars / max(chars_per_line, 1)))
+    lines_used = _segments_lines_used(trial, chars_per_line, verse_per_line)
     return lines_used <= max_lines
+
+
+def _rejoin_same_verse_fragments(segs: list) -> list:
+    """
+    Re-merge consecutive pieces of the same `(chapter, verse)` that were split
+    across slides so the end of a verse flows naturally with the rest of the text
+    instead of remaining a detached orphan fragment.
+    """
+    if not segs:
+        return []
+    merged: list = []
+    for seg in segs:
+        ch, v, num, txt = seg
+        if (
+            merged
+            and merged[-1][0] == ch
+            and merged[-1][1] == v
+            and num is None
+        ):
+            prev_ch, prev_v, prev_num, prev_txt = merged[-1]
+            merged[-1] = (prev_ch, prev_v, prev_num, f"{prev_txt} {txt}".strip())
+        else:
+            merged.append(seg)
+    return merged
 
 
 def build_slides(
@@ -374,11 +411,12 @@ def build_slides(
     verse_per_line: bool = DEFAULTS["verse_per_line"],
 ) -> list[dict]:
     """
-    Build slides that strictly fit inside the visible FreeShow text box,
-    pushing any overflow onto the next slide and verifying down the entire
-    sequence until every slide fits.
+    Build slides that target at least MIN_LINES_PER_SLIDE (5) lines when text is
+    available, stay strictly inside the visible FreeShow text box, and cascade
+    any overflow down subsequent slides without leaving orphan verse ends.
     """
     max_lines, chars_per_line, max_slide_chars = slide_capacity(font_size, max_chars)
+    target_min_lines = min(MIN_LINES_PER_SLIDE, max_lines)
 
     queue = []
     for ch, v, text in verses:
@@ -403,7 +441,7 @@ def build_slides(
             ):
                 cur.append(seg)
             else:
-                halved = max(12, len(seg[3]) // 2)
+                halved = max(24, len(seg[3]) // 2)
                 sub_pieces = split_text(seg[3], halved)
                 if len(sub_pieces) > 1:
                     ch, v, num, _ = seg
@@ -417,7 +455,7 @@ def build_slides(
     if cur:
         chunks.append(cur)
 
-    # Cascading verification pass down all slides
+    # Cascading verification & minimum-line rebalance pass down all slides
     idx = 0
     while idx < len(chunks):
         kept: list = []
@@ -435,7 +473,47 @@ def build_slides(
                 chunks[idx + 1] = overflow + chunks[idx + 1]
             else:
                 chunks.append(overflow)
+
+        # Pull segments from the next slide if current slide has < target_min_lines
+        while (
+            not per_verse
+            and idx + 1 < len(chunks)
+            and chunks[idx + 1]
+            and _segments_lines_used(chunks[idx], chars_per_line, verse_per_line) < target_min_lines
+        ):
+            nxt = chunks[idx + 1][0]
+            if _fits_in_slide(
+                chunks[idx], nxt, max_lines, chars_per_line, max_slide_chars, verse_per_line, False
+            ):
+                chunks[idx].append(chunks[idx + 1].pop(0))
+                if not chunks[idx + 1]:
+                    chunks.pop(idx + 1)
+            else:
+                break
+
         idx += 1
+
+    # Merge a trailing short slide or orphan end into the previous slide if it fits
+    if not per_verse and len(chunks) >= 2:
+        last_lines = _segments_lines_used(chunks[-1], chars_per_line, verse_per_line)
+        last_chars = sum(_segment_display_len(s) for s in chunks[-1])
+        if last_lines < target_min_lines or last_chars < MIN_TAIL_CHARS * 2:
+            merged = list(chunks[-2])
+            rem = list(chunks[-1])
+            while rem and _fits_in_slide(
+                merged, rem[0], max_lines, chars_per_line, max_slide_chars, verse_per_line, False
+            ):
+                merged.append(rem.pop(0))
+            if not rem:
+                chunks[-2] = merged
+                chunks.pop()
+            else:
+                chunks[-2] = merged
+                chunks[-1] = rem
+
+    # Rejoin same-verse fragments within each slide before formatting
+    for i, c in enumerate(chunks):
+        chunks[i] = _rejoin_same_verse_fragments(c)
 
     return [
         {"label": format_reference(book, [(s[0], s[1]) for s in c]), "segments": c}
