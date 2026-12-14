@@ -50,9 +50,11 @@ from bs4 import BeautifulSoup
 # --------------------------------------------------------------------------- #
 DEFAULTS = {
     "output_dir": Path.home() / "Downloads",  # Root output folder
+    "output_format": "both",                  # "slides" | "typst" | "both"
     "typst_out": None,                        # Custom .typ path or None for <out>/<date>/<date>.typ
     "lib_path": None,                         # Typst library path or None for auto-detect
     "reading_type": None,                     # Force "ot" | "epistle" | "gospel" | "psalm" or None (auto)
+    "responsive": False,                      # True = responsive reading by default; False = standard
     "font_size": 120,                         # Slide font size in pt
     "max_chars": None,                        # Optional max chars per slide or None (auto-fit to box)
     "per_verse": False,                       # True = one slide per verse; False = passage slides
@@ -95,6 +97,8 @@ READING_COLUMNS = (
     "new testament reading",
     "gospel",
 )
+
+OUTPUT_FORMATS = ("slides", "typst", "both")
 
 STRIP_SELECTORS = (
     "div.footnotes, div.crossrefs, sup.footnote, sup.crossreference, "
@@ -177,6 +181,7 @@ class Passage:
     ref: str
     version: str
     paragraphs: list[str] = field(default_factory=list)
+    responsive: bool | None = None
 
     @property
     def book(self) -> str:
@@ -537,7 +542,13 @@ def build_text(name: str, slides, verse_per_line: bool) -> str:
 
 
 def passage_from_slides(
-    path: Path, date_key: str, seq: int, shown_ref: str, slides, verse_per_line: bool
+    path: Path,
+    date_key: str,
+    seq: int,
+    shown_ref: str,
+    slides,
+    verse_per_line: bool,
+    responsive: bool | None = None,
 ) -> Passage:
     paragraphs = [
         ("\n" if verse_per_line else " ").join(
@@ -553,6 +564,7 @@ def passage_from_slides(
         ref=shown_ref,
         version=VERSION,
         paragraphs=paragraphs,
+        responsive=responsive,
     )
 
 
@@ -634,14 +646,15 @@ def bool_(b: bool) -> str:
 def render_block(p: Passage, kind: str, last: bool) -> str:
     k = KINDS[kind]
     page_bk = bool_(not last)
+    resp_flag = p.responsive if p.responsive is not None else bool(k["resp"])
     if k["fn"] == "gospel":
         call = (
             f'#gospel(type:"{k["label"]}", intro:true, leader:"{k["leader"]}", '
-            f'people:"{k["people"]}", resp:{bool_(k["resp"])}, pageBk: {page_bk})['
+            f'people:"{k["people"]}", resp:{bool_(resp_flag)}, pageBk: {page_bk})['
         )
     else:
         call = (
-            f'#reading(type: "{k["label"]}", intro: true, resp: {bool_(k["resp"])}, '
+            f'#reading(type: "{k["label"]}", intro: true, resp: {bool_(resp_flag)}, '
             f'leader:"{k["leader"]}", people:"{k["people"]}", pageBk:{page_bk})['
         )
 
@@ -862,7 +875,12 @@ def prompt_start_year(context_label: str) -> int:
 
 
 def parse_reference_lines(
-    lines, source: str = "input", start_year: int | None = None, interactive_year: bool = False
+    lines,
+    source: str = "input",
+    start_year: int | None = None,
+    interactive_year: bool = False,
+    default_responsive: bool = DEFAULTS["responsive"],
+    default_format: str = DEFAULTS["output_format"],
 ):
     items, current_date, year, prev = [], None, start_year, None
     for n, raw in enumerate(lines, 1):
@@ -891,7 +909,7 @@ def parse_reference_lines(
         except ValueError as exc:
             raise ValueError(f"{source}, line {n}: {exc}") from None
         if not parsed:
-            items.append((current_date, line))
+            items.append((current_date, line, default_responsive, default_format))
     return items
 
 
@@ -908,7 +926,12 @@ def is_tsv_content(path: str, text: str) -> bool:
 
 
 def parse_reference_tsv(
-    text: str, source: str = "input", start_year: int | None = None, interactive_year: bool = False
+    text: str,
+    source: str = "input",
+    start_year: int | None = None,
+    interactive_year: bool = False,
+    default_responsive: bool = DEFAULTS["responsive"],
+    default_format: str = DEFAULTS["output_format"],
 ):
     non_comment_lines = [
         ln for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")
@@ -969,7 +992,7 @@ def parse_reference_tsv(
             for part in re.split(r"\s*/\s*", cell):
                 ref = part.strip()
                 if ref:
-                    items.append((row_date, ref))
+                    items.append((row_date, ref, default_responsive, default_format))
 
     return items
 
@@ -1055,11 +1078,27 @@ def infer_year(path: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def collect_references(args) -> list[tuple[str | None, str]]:
-    items = list(getattr(args, "_prompted_items", []))
-    items += [(None, ref) for ref in args.references]
+def _normalize_item(entry, default_resp: bool, default_fmt: str):
+    if isinstance(entry, tuple) and len(entry) == 4:
+        return entry
+    if isinstance(entry, tuple) and len(entry) == 2:
+        d, r = entry
+        return (d, r, default_resp, default_fmt)
+    return (None, str(entry), default_resp, default_fmt)
+
+
+def collect_references(args) -> list[tuple[str | None, str, bool, str]]:
+    default_resp = bool(getattr(args, "responsive", DEFAULTS["responsive"]))
+    default_fmt = getattr(args, "output_format", DEFAULTS["output_format"])
+
+    items: list[tuple[str | None, str, bool, str]] = [
+        _normalize_item(entry, default_resp, default_fmt)
+        for entry in getattr(args, "_prompted_items", [])
+    ]
+    items += [(None, ref, default_resp, default_fmt) for ref in args.references]
+
     start_year = args.year
-    if args.file:
+    if args.file and not getattr(args, "_file_already_loaded", False):
         if start_year is None:
             start_year = infer_year(args.file)
             if start_year:
@@ -1071,11 +1110,21 @@ def collect_references(args) -> list[tuple[str | None, str]]:
         before = len(items)
         if is_tsv_content(args.file, text):
             items += parse_reference_tsv(
-                text, args.file, start_year, interactive_year=True
+                text,
+                args.file,
+                start_year,
+                interactive_year=True,
+                default_responsive=default_resp,
+                default_format=default_fmt,
             )
         else:
             items += parse_reference_lines(
-                text.splitlines(), args.file, start_year, interactive_year=True
+                text.splitlines(),
+                args.file,
+                start_year,
+                interactive_year=True,
+                default_responsive=default_resp,
+                default_format=default_fmt,
             )
         print(f"Read {len(items) - before} references from {args.file}")
         print(
@@ -1089,9 +1138,21 @@ def collect_references(args) -> list[tuple[str | None, str]]:
     if not items and not sys.stdin.isatty():
         stdin_text = sys.stdin.read()
         if is_tsv_content("stdin", stdin_text):
-            items += parse_reference_tsv(stdin_text, "stdin", start_year)
+            items += parse_reference_tsv(
+                stdin_text,
+                "stdin",
+                start_year,
+                default_responsive=default_resp,
+                default_format=default_fmt,
+            )
         else:
-            items += parse_reference_lines(stdin_text.splitlines(), "stdin", start_year)
+            items += parse_reference_lines(
+                stdin_text.splitlines(),
+                "stdin",
+                start_year,
+                default_responsive=default_resp,
+                default_format=default_fmt,
+            )
     return items
 
 
@@ -1108,18 +1169,197 @@ def _ask_yes_no(prompt: str, default: bool = False) -> bool:
         print("Please enter 'y' or 'n' (or press Enter for default).")
 
 
+def _ask_choice(prompt: str, options: list[tuple[str, str, object]], default_key: str):
+    menu = " / ".join(f"[{k}] {label}" for k, label, _ in options)
+    lookup: dict[str, object] = {}
+    for k, label, val in options:
+        lookup[k.lower()] = val
+        lookup[label.lower()] = val
+    while True:
+        raw = input(f"{prompt} {menu} [{default_key}]: ").strip().lower()
+        if not raw:
+            raw = default_key.lower()
+        if raw in lookup:
+            return lookup[raw]
+        print(f"Please choose one of: {', '.join(k for k, _, _ in options)}.")
+
+
+def _parse_inline_modifiers(
+    raw_line: str, default_responsive: bool, default_format: str
+) -> tuple[str, bool | None, str | None]:
+    """
+    Allow optional inline suffix tokens on a typed reference, e.g.:
+      'Psalm 110:1-4 r' -> ('Psalm 110:1-4', True, None)
+      'Isaiah 7:10-14 s typst' -> ('Isaiah 7:10-14', False, 'typst')
+    """
+    tokens = raw_line.strip().split()
+    if len(tokens) < 2:
+        return raw_line.strip(), None, None
+
+    resp_override: bool | None = None
+    fmt_override: str | None = None
+    consumed_tail = False
+
+    tail_start = len(tokens)
+    for i in range(len(tokens) - 1, 0, -1):
+        tok = tokens[i].lower().strip(",|[]()")
+        if tok in ("r", "resp", "responsive"):
+            resp_override = True
+            tail_start = i
+            consumed_tail = True
+        elif tok in ("std", "standard", "plain", "normal"):
+            resp_override = False
+            tail_start = i
+            consumed_tail = True
+        elif tok in ("1", "slides", "slide", "freeshow"):
+            fmt_override = "slides"
+            tail_start = i
+            consumed_tail = True
+        elif tok in ("2", "typ", "typst"):
+            fmt_override = "typst"
+            tail_start = i
+            consumed_tail = True
+        elif tok in ("3", "both"):
+            fmt_override = "both"
+            tail_start = i
+            consumed_tail = True
+        else:
+            if consumed_tail:
+                break
+            return raw_line.strip(), None, None
+
+    kept = tokens[:tail_start]
+    cleaned = " ".join(kept).strip()
+    return (cleaned or raw_line.strip()), resp_override, fmt_override
+
+
+def _prompt_single_reading_options(
+    ref_label: str,
+    default_responsive: bool,
+    default_format: str,
+    last_format: str,
+    preset_resp: bool | None = None,
+    preset_fmt: str | None = None,
+) -> tuple[bool, str, str]:
+    """Return `(is_responsive, item_format, next_last_format)`."""
+    resp_key = "2" if default_responsive else "1"
+    if preset_resp is not None:
+        is_resp = preset_resp
+    else:
+        is_resp = bool(
+            _ask_choice(
+                f"  Reading mode for '{ref_label}'",
+                [("1", "Standard", False), ("2", "Responsive", True)],
+                resp_key,
+            )
+        )
+
+    fmt_default = preset_fmt or last_format or default_format
+    fmt_key_map = {"slides": "1", "typst": "2", "both": "3"}
+    if preset_fmt is not None:
+        item_fmt = preset_fmt
+    else:
+        item_fmt = str(
+            _ask_choice(
+                f"  Output type for '{ref_label}'",
+                [
+                    ("1", "Slides (.show/.txt)", "slides"),
+                    ("2", "Typst (.typ)", "typst"),
+                    ("3", "Both", "both"),
+                ],
+                fmt_key_map.get(fmt_default, "3"),
+            )
+        )
+    return is_resp, item_fmt, item_fmt
+
+
+def _configure_file_readings_individually(
+    raw_readings: list[tuple[str | None, str]],
+    default_responsive: bool,
+    default_format: str,
+) -> list[tuple[str | None, str, bool, str]]:
+    print("\n--- Configure File Readings Individually ---")
+    configured: list[tuple[str | None, str, bool, str]] = []
+    last_fmt = default_format
+    for idx, (dt, ref) in enumerate(raw_readings, start=1):
+        header = f"{dt} — {ref}" if dt else ref
+        print(f"[{idx}/{len(raw_readings)}] {header}")
+        is_resp, item_fmt, last_fmt = _prompt_single_reading_options(
+            ref, default_responsive, default_format, last_fmt
+        )
+        configured.append((dt, ref, is_resp, item_fmt))
+    print("--------------------------------------------")
+    return configured
+
+
 def prompt_user_setup(args) -> None:
     print("\n=== FreeShow + Typst Bible Setup ===")
     print("Press Enter to accept the default in brackets.\n")
 
-    # 1. References & dates
-    print("--- 1. References & Dates ---")
+    # 1. Input source (input type)
+    print("--- 1. Input Source ---")
     src_choice = input(
         "Source: [1] Type references (default) or [2] Load TSV/text file [1/2]: "
     ).strip()
-    is_single_set = True
-    if src_choice == "2":
-        is_single_set = False
+    is_single_set = src_choice != "2"
+
+    # 2. Output type, reading mode & Typst reading type (asked right after input type)
+    print("\n--- 2. Output Type & Reading Options ---")
+    fmt_default_key = {"slides": "1", "typst": "2", "both": "3"}.get(
+        args.output_format, "3"
+    )
+    default_fmt = str(
+        _ask_choice(
+            "Output type",
+            [
+                ("1", "Slides (.show/.txt)", "slides"),
+                ("2", "Typst (.typ)", "typst"),
+                ("3", "Both", "both"),
+            ],
+            fmt_default_key,
+        )
+    )
+    args.output_format = default_fmt
+
+    resp_default_key = "2" if args.responsive else "1"
+    default_resp = bool(
+        _ask_choice(
+            "Default reading format",
+            [("1", "Standard", False), ("2", "Responsive", True)],
+            resp_default_key,
+        )
+    )
+    args.responsive = default_resp
+
+    if default_fmt in ("typst", "both"):
+        kind_choices = "/".join(sorted(KINDS))
+        while True:
+            kind_input = input(
+                f"Typst reading type ({kind_choices}) [{args.kind or 'auto'}]: "
+            ).strip().lower()
+            if not kind_input or kind_input == "auto":
+                args.kind = None
+                break
+            if kind_input in KINDS:
+                args.kind = kind_input
+                break
+            print(f"Please enter 'auto' or one of: {kind_choices}.")
+
+    per_reading_mode = _ask_choice(
+        "Apply defaults automatically or customize each reading",
+        [
+            ("1", "Auto (same defaults for all)", False),
+            ("2", "Per reading (set reading & output individually)", True),
+        ],
+        "1",
+    )
+
+    # 3. References & dates
+    print("\n--- 3. References & Dates ---")
+    configured_items: list[tuple[str | None, str, bool, str]] = []
+    last_fmt = default_fmt
+
+    if not is_single_set:
         while True:
             file_path = (
                 input("Path to TSV or text file: ").strip().strip('"').strip("'")
@@ -1141,6 +1381,40 @@ def prompt_user_setup(args) -> None:
             "Include optional parenthetical verses (e.g. Luke 3:1-14 (15-20))",
             default=args.include_optional,
         )
+
+        if per_reading_mode:
+            start_yr = args.year or infer_year(args.file)
+            if start_yr and args.year is None:
+                print(
+                    f"Using {start_yr} as the year of the first date "
+                    "(from the file name; override with --year)."
+                )
+            text = Path(args.file).expanduser().read_text(encoding="utf-8-sig")
+            if is_tsv_content(args.file, text):
+                parsed_file = parse_reference_tsv(
+                    text,
+                    args.file,
+                    start_yr,
+                    interactive_year=True,
+                    default_responsive=default_resp,
+                    default_format=default_fmt,
+                )
+            else:
+                parsed_file = parse_reference_lines(
+                    text.splitlines(),
+                    args.file,
+                    start_yr,
+                    interactive_year=True,
+                    default_responsive=default_resp,
+                    default_format=default_fmt,
+                )
+            print(f"Read {len(parsed_file)} references from {args.file}")
+            configured_items = _configure_file_readings_individually(
+                [(dt, ref) for dt, ref, _, _ in parsed_file],
+                default_resp,
+                default_fmt,
+            )
+            args._file_already_loaded = True
     else:
         date_input = input(
             "Service date (e.g. 2026-12-13 or 13-Dec) [undated]: "
@@ -1159,78 +1433,97 @@ def prompt_user_setup(args) -> None:
                 yr = args.year or prompt_start_year(f"date {date_input!r}")
                 active_date = datetime(yr, month, day).strftime("%Y-%m-%d")
 
-        print('Enter Bible references one per line (e.g. "John 3:16-18"; blank line to finish):')
-        entered = []
+        if per_reading_mode:
+            print(
+                'Enter each reference (blank line when done); you will set reading & output right after each one.\n'
+                'Optional shortcut on same line: append "r"/"std" and "slides"/"typst"/"both" (e.g. "Psalm 23 r typst").'
+            )
+        else:
+            print('Enter Bible references one per line (e.g. "John 3:16-18"; blank line to finish):')
+
         while True:
             ref_line = input("  Reference: ").strip()
             if not ref_line:
                 break
-            entered.append((active_date, ref_line))
-        args._prompted_items = entered
+            if per_reading_mode:
+                clean_ref_in, preset_r, preset_f = _parse_inline_modifiers(
+                    ref_line, default_resp, default_fmt
+                )
+                is_resp, item_fmt, last_fmt = _prompt_single_reading_options(
+                    clean_ref_in,
+                    default_resp,
+                    default_fmt,
+                    last_fmt,
+                    preset_resp=preset_r,
+                    preset_fmt=preset_f,
+                )
+                configured_items.append((active_date, clean_ref_in, is_resp, item_fmt))
+            else:
+                configured_items.append((active_date, ref_line, default_resp, default_fmt))
 
-    # 2. Slide layout
-    print("\n--- 2. Slide Layout ---")
-    mode_default = "2" if args.per_verse else "1"
-    choice = input(
-        f"Slide grouping: [1] Passage slides or [2] One verse per slide [{mode_default}]: "
-    ).strip()
-    if choice == "2":
-        args.per_verse = True
-    elif choice == "1":
-        args.per_verse = False
+    args._prompted_items = configured_items
 
-    fs_input = input(f"Font size in pt [{args.font_size}]: ").strip()
-    if fs_input:
-        if not fs_input.isdigit() or int(fs_input) <= 0:
-            raise ValueError("Font size must be a positive integer.")
-        args.font_size = int(fs_input)
-
-    cap_default = str(args.max_chars) if args.max_chars else "auto-fit to box"
-    cap_input = input(f"Max characters per slide [{cap_default}]: ").strip().lower()
-    if cap_input:
-        if cap_input in ("auto", "auto-fit", "none"):
-            args.max_chars = None
-        elif cap_input.isdigit() and int(cap_input) > 0:
-            args.max_chars = int(cap_input)
-        else:
-            raise ValueError("Max characters must be a positive integer or 'auto'.")
-
-    args.verse_numbers = _ask_yes_no("Show verse numbers", default=args.verse_numbers)
-    args.verse_per_line = _ask_yes_no(
-        "Start each verse on a new line", default=args.verse_per_line
+    any_slides = default_fmt in ("slides", "both") or any(
+        fmt in ("slides", "both") for _, _, _, fmt in configured_items
     )
-    args.no_ref_line = _ask_yes_no(
-        "Hide bottom reference label", default=args.no_ref_line
+    any_typst = default_fmt in ("typst", "both") or any(
+        fmt in ("typst", "both") for _, _, _, fmt in configured_items
     )
 
-    # 3. Typst & output
-    print("\n--- 3. Typst & Output ---")
-    kind_choices = "/".join(sorted(KINDS))
-    kind_input = input(
-        f"Typst reading type ({kind_choices}) [{args.kind or 'auto'}]: "
-    ).strip().lower()
-    if kind_input:
-        if kind_input == "auto":
-            args.kind = None
-        elif kind_input in KINDS:
-            args.kind = kind_input
-        else:
-            raise ValueError(f"Reading type must be one of: {kind_choices}, or 'auto'.")
+    # 4. Slide layout
+    if any_slides:
+        print("\n--- 4. Slide Layout ---")
+        mode_default = "2" if args.per_verse else "1"
+        choice = input(
+            f"Slide grouping: [1] Passage slides or [2] One verse per slide [{mode_default}]: "
+        ).strip()
+        if choice == "2":
+            args.per_verse = True
+        elif choice == "1":
+            args.per_verse = False
 
-    lib_input = input(
-        f"Typst library path [{args.lib or 'auto'}]: "
-    ).strip().strip('"').strip("'")
-    if lib_input:
-        args.lib = lib_input
+        fs_input = input(f"Font size in pt [{args.font_size}]: ").strip()
+        if fs_input:
+            if not fs_input.isdigit() or int(fs_input) <= 0:
+                raise ValueError("Font size must be a positive integer.")
+            args.font_size = int(fs_input)
 
-    if is_single_set:
-        typst_out_input = input(
-            f"Custom .typ output path [{args.typst_out or '<out>/<date>/<date>.typ'}]: "
-        ).strip().strip('"').strip("'")
-        if typst_out_input:
-            args.typst_out = typst_out_input
+        cap_default = str(args.max_chars) if args.max_chars else "auto-fit to box"
+        cap_input = input(f"Max characters per slide [{cap_default}]: ").strip().lower()
+        if cap_input:
+            if cap_input in ("auto", "auto-fit", "none"):
+                args.max_chars = None
+            elif cap_input.isdigit() and int(cap_input) > 0:
+                args.max_chars = int(cap_input)
+            else:
+                raise ValueError("Max characters must be a positive integer or 'auto'.")
 
-    args.compile = _ask_yes_no("Compile Typst files to PDF", default=args.compile)
+        args.verse_numbers = _ask_yes_no("Show verse numbers", default=args.verse_numbers)
+        args.verse_per_line = _ask_yes_no(
+            "Start each verse on a new line", default=args.verse_per_line
+        )
+        args.no_ref_line = _ask_yes_no(
+            "Hide bottom reference label", default=args.no_ref_line
+        )
+
+    # 5. Typst & output files
+    print("\n--- 5. Typst & Output Files ---")
+    if any_typst:
+        if _ask_yes_no("Customize Typst library or .typ output path", default=False):
+            lib_input = input(
+                f"Typst library path [{args.lib or 'auto'}]: "
+            ).strip().strip('"').strip("'")
+            if lib_input:
+                args.lib = lib_input
+
+            if is_single_set:
+                typst_out_input = input(
+                    f"Custom .typ output path [{args.typst_out or '<out>/<date>/<date>.typ'}]: "
+                ).strip().strip('"').strip("'")
+                if typst_out_input:
+                    args.typst_out = typst_out_input
+
+        args.compile = _ask_yes_no("Compile Typst files to PDF", default=args.compile)
 
     out_input = input(f"Output folder [{args.out}]: ").strip().strip('"').strip("'")
     if out_input:
@@ -1271,6 +1564,18 @@ def main() -> None:
         "--out",
         default=str(DEFAULTS["output_dir"]),
         help=f"output root folder (default: {DEFAULTS['output_dir']})",
+    )
+    p.add_argument(
+        "--output-format",
+        choices=OUTPUT_FORMATS,
+        default=DEFAULTS["output_format"],
+        help=f"default output format: slides, typst, or both (default: {DEFAULTS['output_format']})",
+    )
+    p.add_argument(
+        "--responsive",
+        action="store_true",
+        default=DEFAULTS["responsive"],
+        help="format readings as responsive readings by default",
     )
     p.add_argument(
         "--typst-out",
@@ -1363,8 +1668,9 @@ def main() -> None:
         items = collect_references(args)
         if not items:
             p.error("no references given")
-        lib_path = find_lib(args.lib)
-        lib_text = lib_path.read_text(encoding="utf-8-sig")
+        needs_typst = any(fmt in ("typst", "both") for _, _, _, fmt in items)
+        lib_path = find_lib(args.lib) if needs_typst else None
+        lib_text = lib_path.read_text(encoding="utf-8-sig") if lib_path else ""
     except (ValueError, OSError, FileNotFoundError) as exc:
         p.error(str(exc))
 
@@ -1382,9 +1688,10 @@ def main() -> None:
     fetched = False
     passages_by_group: dict[str, list[Passage]] = defaultdict(list)
 
-    for date, raw_ref in items:
+    for date, raw_ref, is_responsive, item_fmt in items:
         ref = clean_reference(raw_ref, args.include_optional)
-        label = f"{date} {ref}" if date else ref
+        mode_tag = "responsive" if is_responsive else "standard"
+        label = f"{date} {ref} [{mode_tag}, {item_fmt}]" if date else f"{ref} [{mode_tag}, {item_fmt}]"
         if ref != raw_ref:
             label += f"   [from: {raw_ref}]"
 
@@ -1404,16 +1711,20 @@ def main() -> None:
 
         show_path = group_dir / f"{stem}.show"
         text_path = group_dir / f"{stem}.txt"
+        wants_slides = item_fmt in ("slides", "both")
+        wants_typst = item_fmt in ("typst", "both")
 
-        if show_path.exists() and text_path.exists() and not args.overwrite:
+        if wants_slides and show_path.exists() and text_path.exists() and not args.overwrite:
             print(f"- {label}: already exists, skipped")
-            try:
-                p_item = parse_passage_file(text_path)
-                p_item.date = group_key
-                p_item.seq = seq_num
-                passages_by_group[group_key].append(p_item)
-            except Exception as exc:
-                warn(f"could not parse existing {text_path.name} for Typst: {exc}")
+            if wants_typst:
+                try:
+                    p_item = parse_passage_file(text_path)
+                    p_item.date = group_key
+                    p_item.seq = seq_num
+                    p_item.responsive = is_responsive
+                    passages_by_group[group_key].append(p_item)
+                except Exception as exc:
+                    warn(f"could not parse existing {text_path.name} for Typst: {exc}")
             continue
 
         if fetched:
@@ -1433,20 +1744,34 @@ def main() -> None:
                 verse_per_line=args.verse_per_line,
             )
             title = f"{date} {shown_ref}" if date else shown_ref
+            summary_parts: list[str] = []
 
-            show = build_show(title, slides, args)
-            with open(show_path, "w", encoding="utf-8") as fh:
-                json.dump(show, fh, ensure_ascii=False, indent=2)
+            if wants_slides:
+                show = build_show(title, slides, args)
+                with open(show_path, "w", encoding="utf-8") as fh:
+                    json.dump(show, fh, ensure_ascii=False, indent=2)
 
-            text = build_text(title, slides, args.verse_per_line)
-            text_path.write_text(text, encoding="utf-8")
+                text = build_text(title, slides, args.verse_per_line)
+                text_path.write_text(text, encoding="utf-8")
+                summary_parts.append(f"{len(slides)} slides")
 
-            p_item = passage_from_slides(
-                text_path, group_key, seq_num, shown_ref, slides, args.verse_per_line
+            if wants_typst:
+                p_item = passage_from_slides(
+                    text_path,
+                    group_key,
+                    seq_num,
+                    shown_ref,
+                    slides,
+                    args.verse_per_line,
+                    responsive=is_responsive,
+                )
+                passages_by_group[group_key].append(p_item)
+                summary_parts.append("typst")
+
+            print(
+                f"\u2713 {label}: {len(verses)} verses -> "
+                f"{', '.join(summary_parts) or 'done'} ({group_key}/{stem})"
             )
-            passages_by_group[group_key].append(p_item)
-
-            print(f"\u2713 {label}: {len(verses)} verses -> {len(slides)} slides ({group_key}/{stem})")
         except Exception as exc:
             failures.append(label)
             print(f"\u2717 {label}: {exc}", file=sys.stderr)
