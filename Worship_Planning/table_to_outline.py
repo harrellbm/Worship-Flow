@@ -3,6 +3,8 @@
 
 Usage: python3 table_to_outline.py lcos_worship_2026_2027.tsv [-o outline.typ]
 """
+#TODO: make it so that first communion lyric video is generated for the table
+
 import argparse
 import csv
 import re
