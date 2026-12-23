@@ -2,62 +2,23 @@
 """
 bible_to_freeshow.py
 
-Takes Bible references, pulls the ESV text from BibleGateway, and writes:
-  * one FreeShow show (.show, JSON) per reference
-  * one plain text (.txt) file per reference
+Takes Bible references (CLI arguments, TSV schedule, text file, stdin, or an
+interactive prompt), pulls the ESV text from BibleGateway, and writes FreeShow
+show files (.show) into <out>/<date>/ (or <out>/undated/).
 
 Examples
 --------
-    python bible_to_freeshow.py --file yaag_2026_2027.tsv --out ./services
-    python bible_to_freeshow.py --file references.txt --out ./services
-    python bible_to_freeshow.py "John 3:16-18" "Psalm 23"      (undated)
-    python bible_to_freeshow.py "John 3:16-18" --per-verse
-    python bible_to_freeshow.py "Romans 8:28-39" --max-chars 220 --font-size 120
-    python bible_to_freeshow.py                                 (interactive prompts)
-
-TSV file format
----------------
-Expected columns include:
-    date | day of week | season | color | service | psalm | old testament reading | new testament reading | gospel
-
-Each non-empty reading cell is processed in order (psalm, old testament
-reading, new testament reading, gospel). Slash-separated options (e.g.
-"Mark 11:1-10 / Mark 13:24-37") are split into separate references.
-
-Text file format (also supported)
----------------------------------
-A date line starts each set of references; every reference goes on its own
-line. Blank lines and lines starting with # are ignored.
-
-    28-Nov                          <- no year: taken from the file name
-    Psalm 25:1-10 (6)               (yaag_2027.txt -> 2027) or --year; the year
-    Jeremiah 33:14-16               rolls over by itself after December
-    Luke 21:25-36
-
-    2-Jan
-    Psalm 119:97-104 (99)
-    Luke 2:40-52
-
-Full dates also work: 2026-12-13, 12/13/2026, 11-29-2026, "December 13, 2026", ...
-
-Lectionary notation is cleaned up before searching:
-  * "(6)" after a psalm is a refrain verse and is dropped
-  * other (parenthesized) verses are optional: dropped by default, kept with
-    --include-optional   e.g. "Luke 3:1-14 (15-20)" -> "Luke 3:1-14"
-  * half verses ("10a", "31b") become whole verses; "Philemon 1-21:" is fixed
-
-Output files are named  YYYY-MM-DD_NN_Reference  (NN = order within that date).
-Existing files are skipped, so an interrupted run can simply be started again.
+    python bible_to_freeshow.py "John 3:16-18" "Psalm 23" --out ./out
+    python bible_to_freeshow.py --file schedule.tsv
+    python bible_to_freeshow.py --file references.txt --responsive
+    python bible_to_freeshow.py
 
 Install dependencies:
     pip install requests beautifulsoup4
-
-Notes
------
-* Do not combine references from different books on one line.
-* The ESV is copyrighted by Crossway. The required notice is added to every
-  output file. Check Crossway's permissions page for your usage (limits apply).
 """
+
+
+from __future__ import annotations
 
 import argparse
 import csv
@@ -67,12 +28,36 @@ import re
 import sys
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 import requests
 from bs4 import BeautifulSoup
 
+
+# --------------------------------------------------------------------------- #
+# Defaults
+# --------------------------------------------------------------------------- #
+DEFAULTS = {
+    "output_dir": Path.home() / "Downloads",  # Root output folder
+    "responsive": False,                      # True = alternating Pastor/People reading for everything
+    "font_size": 120,                         # Slide font size in px (FreeShow's own unit, 1920x1080 canvas)
+    "max_chars": None,                        # Optional max chars per slide or None (auto-fit to box)
+    "per_verse": False,                       # True = one slide per verse; False = passage slides
+    "verse_numbers": False,                   # True = include verse numbers
+    "verse_per_line": False,                  # True = start each verse on a new line
+    "no_ref_line": False,                     # True = hide bottom slide reference label
+    "year": None,                             # Starting year for yearless dates or None (auto/prompt)
+    "include_optional": False,                # True = include parenthetical optional verses from files
+    "overwrite": False,                       # True = regenerate existing .show files
+    "delay": 2.0,                             # Seconds between BibleGateway requests
+}
+
+
+# --------------------------------------------------------------------------- #
+# Constants
+# --------------------------------------------------------------------------- #
 BASE_URL = "https://www.biblegateway.com/passage/"
 VERSION = "ESV"
 ESV_COPYRIGHT = (
@@ -87,49 +72,212 @@ USER_AGENT = (
 GROUP_COLOR = "#5825f5"
 SHOW_CATEGORY = "Scripture"
 
-READING_COLUMNS = (
-    "psalm",
-    "old testament reading",
-    "new testament reading",
-    "gospel",
-)
+# Visible FreeShow main text box geometry (px, on FreeShow's 1920x1080 canvas)
+TEXT_BOX_TOP = 50
+TEXT_BOX_LEFT = 100
+TEXT_BOX_WIDTH = 1720
+TEXT_BOX_HEIGHT = 820
+# Typical proportional sans-serif text: ~0.44-0.50 em per character on average
+# (Arial/Liberation Sans 0.44, DejaVu Sans 0.50) and ~1.2 em line height.
+AVG_CHAR_WIDTH_EM = 0.48
+LINE_HEIGHT_EM = 1.2
+SLIDE_PENALTY = 1.0  # packing cost per extra slide (prefers fewer, evenly filled slides)
 
-# Elements inside the passage container that are not scripture text.
+READING_COLUMNS = {
+    "psalm": "psalm",
+    "old testament reading": "ot",
+    "old testament": "ot",
+    "new testament reading": "epistle",
+    "new testament": "epistle",
+    "epistle": "epistle",
+    "gospel": "gospel",
+    "gospel reading": "gospel",
+}
 STRIP_SELECTORS = (
     "div.footnotes, div.crossrefs, sup.footnote, sup.crossreference, "
     "sup.versenum, span.chapternum, h1, h2, h3, h4, a.full-chap-link, "
     ".passage-other-trans"
 )
-
-SUPERSCRIPT = str.maketrans("0123456789", "\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079")
-
-# Progressively finer places to break a verse that is too long for one slide.
-SPLITTERS = (
-    r"(?:(?<=[.!?])|(?<=[.!?][\u201d\u2019]))\s+",  # sentence ends
-    r"(?<=[;:])\s+",
-    r"(?<=,)\s+",
-    r"\s+",
-)
+RESPONSIVE_LEADER_CODE = "pa"
+RESPONSIVE_PEOPLE_CODE = "pe"
+RESPONSIVE_SHOW_PREFIXES = {
+    RESPONSIVE_LEADER_CODE: "\u2119:",
+    RESPONSIVE_PEOPLE_CODE: "\u03a1eople:",
+}
 
 
 # --------------------------------------------------------------------------- #
-# Fetching / parsing
+# Data model
 # --------------------------------------------------------------------------- #
-def clean(text):
+@dataclass
+class Piece:
+    """A run of verse text plus where it sits in the printed passage."""
+    ch: int
+    v: int
+    text: str
+    block: int      # paragraph / stanza number
+    line: int       # source line number (meaningful for poetry)
+    poetry: bool
+
+
+@dataclass
+class Seg:
+    """A slide fragment: a whole verse, or one piece of a long verse."""
+    ch: int
+    v: int
+    num: str | None
+    text: str
+    speaker: str | None = None   # responsive reading speaker code, else None
+
+
+@dataclass
+class RefItem:
+    date: str | None
+    ref: str
+
+
+def warn(msg: str) -> None:
+    print(f"warning: {msg}", file=sys.stderr)
+
+
+# --------------------------------------------------------------------------- #
+# Reference helpers
+# --------------------------------------------------------------------------- #
+def clean(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def verse_key(span):
-    """Return (chapter, verse) from a class like 'text John-3-16', else None."""
+def book_name(reference: str) -> str:
+    m = re.match(r"^((?:[123]\s)?[A-Za-z][A-Za-z\s.]*?)\s+\d", reference.strip())
+    return m.group(1).strip() if m else reference.strip()
+
+
+def display_ref(ref: str) -> str:
+    """Typographic form used everywhere a reference is shown: 61:1-4 -> 61:1\u20134."""
+    return re.sub(r"(?<=\d)\s*-\s*(?=\d)", "\u2013", clean(ref))
+
+
+def format_reference(book: str, verse_keys) -> str:
+    by_chapter: dict[int, list[int]] = {}
+    for ch, v in sorted(set(verse_keys)):
+        by_chapter.setdefault(ch, []).append(v)
+    parts = []
+    for ch, vs in by_chapter.items():
+        runs, start, prev = [], vs[0], vs[0]
+        for v in vs[1:] + [None]:
+            if v is not None and v == prev + 1:
+                prev = v
+                continue
+            runs.append(str(start) if start == prev else f"{start}\u2013{prev}")
+            start = prev = v
+        parts.append(f"{ch}:{', '.join(runs)}")
+    return f"{book} " + "; ".join(parts)
+
+
+BOOK_REST = re.compile(r"^((?:[1-3]\s)?[A-Za-z][A-Za-z\s]*?)\s+(\d.*)$")
+PAREN = re.compile(r"\(([^)]*)\)")
+TOKEN_FIRST = re.compile(r"^(\d+):(\d+)(?:-(\d+))?$")
+TOKEN_NEXT = re.compile(r"^(\d+)(?:-(\d+))?$")
+
+
+def _antiphon_start(book: str, rest: str, groups) -> int | None:
+    if book.lower() not in ("psalm", "psalms") or not groups:
+        return None
+    last = groups[-1]
+    if rest[last.end() :].strip():
+        return None
+    prefix = rest[: last.start()]
+    if len(groups) > 1 or ":" not in prefix:
+        return last.start()
+    first = re.match(r"\d+", last.group(1).strip())
+    if first and int(first.group()) == int(re.findall(r"\d+", prefix)[-1]) + 1:
+        return None
+    return last.start()
+
+
+def _merge_ranges(tokens: list[str]) -> str | None:
+    m = TOKEN_FIRST.match(tokens[0])
+    if not m:
+        return None
+    chapter = m.group(1)
+    ranges = [(int(m.group(2)), int(m.group(3) or m.group(2)))]
+    for tok in tokens[1:]:
+        m = TOKEN_NEXT.match(tok)
+        if not m:
+            return None
+        ranges.append((int(m.group(1)), int(m.group(2) or m.group(1))))
+    merged = [ranges[0]]
+    for start, end in ranges[1:]:
+        if start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return chapter + ":" + ", ".join(
+        str(a) if a == b else f"{a}-{b}" for a, b in merged
+    )
+
+
+def clean_reference(ref: str, include_optional: bool = DEFAULTS["include_optional"]) -> str:
+    ref = ref.replace("\u00a0", " ")
+    ref = re.sub(r"[\u2010-\u2015\u2212]", "-", ref)  # any dash -> hyphen
+    ref = re.sub(r"\s+", " ", ref).strip()
+    m = BOOK_REST.match(ref)
+    if not m:
+        return ref
+    book, rest = m.groups()
+
+    antiphon = _antiphon_start(book, rest, list(PAREN.finditer(rest)))
+
+    def repl(mo):
+        if mo.start() == antiphon or not include_optional:
+            return " "
+        return f" {mo.group(1)} "
+
+    rest = PAREN.sub(repl, rest)
+    rest = re.sub(r"(?<=\d)[a-d](?![A-Za-z])", "", rest)
+    rest = re.sub(r"\s*-+\s*", "-", rest)
+    rest = re.sub(r"(\d+):\s+(?=\d+:)", "", rest)
+    rest = re.sub(r":\s+", ":", rest)
+    tokens = [t for t in re.split(r"[,;\s]+", rest.strip(" :;,")) if t]
+    if not tokens:
+        return book
+
+    groups: list[list[str]] = []
+    for tok in tokens:
+        if ":" in tok or not groups:
+            groups.append([tok])
+        else:
+            groups[-1].append(tok)
+    parts = [_merge_ranges(g) or ", ".join(g) for g in groups]
+    return f"{book} " + "; ".join(parts)
+
+
+# --------------------------------------------------------------------------- #
+# Fetching
+# --------------------------------------------------------------------------- #
+def verse_key(span) -> tuple[int, int] | None:
     for cls in span.get("class", []):
         m = re.match(r"^[\w-]+?-(\d+)-(\d+)$", cls)
-        if m and cls != "text":
+        if m:
             return int(m.group(1)), int(m.group(2))
     return None
 
 
-def fetch_passage(session, reference):
-    """Return (canonical_reference, [(chapter, verse, text), ...])."""
+def _nearest_poetry_div(span, container):
+    for parent in span.parents:
+        if parent is container:
+            return None
+        if parent.name == "div" and "poetry" in (parent.get("class") or []):
+            return parent
+    return None
+
+
+def fetch_passage(session: requests.Session, reference: str):
+    """
+    Returns `(canonical_reference, pieces)`. `pieces` are the verse-text runs in
+    reading order, each tagged with the paragraph/stanza and poetry line it came
+    from, so the printed layout can follow the Bible text rather than the slides.
+    """
     resp = session.get(
         BASE_URL, params={"search": reference, "version": VERSION}, timeout=30
     )
@@ -147,153 +295,323 @@ def fetch_passage(session, reference):
             canonical = clean(el.get_text())
             break
 
-    verses = {}
-    for container in containers:  # one per passage when a query has several ranges
+    pieces: list[Piece] = []
+    seen_keys: set[tuple[int, int]] = set()
+    block_no = line_no = -1
+    last_block_key = last_para = None
+
+    for container in containers:
         for el in container.select(STRIP_SELECTORS):
             el.extract()
         for br in container.find_all("br"):
             br.replace_with(" ")
-        for el in container.select(".small-caps"):  # LORD in the ESV
+        for el in container.select(".small-caps"):
             el.replace_with(el.get_text().upper())
 
-        local = {}
+        keys_this_container: set[tuple[int, int]] = set()
         for span in container.select("span.text"):
             key = verse_key(span)
-            if key is None:
+            if key is None or key in seen_keys:
+                continue
+            # a verse span nested inside another verse span would be counted twice
+            if any(
+                p.name == "span" and "text" in (p.get("class") or []) and verse_key(p)
+                for p in span.parents
+            ):
                 continue
             text = clean(span.get_text())
-            if text:
-                local.setdefault(key, []).append(text)
-        for key, parts in local.items():
-            verses.setdefault(key, parts)  # skip verses already seen (overlapping ranges)
+            if not text:
+                continue
+            keys_this_container.add(key)
 
-    if not verses:
+            poetry_div = _nearest_poetry_div(span, container)
+            para = span.find_parent("p")
+            classes = (para.get("class") or []) if para is not None else []
+            is_line = poetry_div is not None or "line" in classes
+            if poetry_div is not None:
+                block_key = ("div", id(poetry_div))
+            elif is_line:
+                block_key = ("lines", id(container))
+            elif para is not None:
+                block_key = ("p", id(para))
+            else:
+                block_key = ("c", id(container))
+            stanza_start = (
+                is_line and para is not last_para and any(c.startswith("top-") for c in classes)
+            )
+            if block_key != last_block_key or stanza_start:
+                block_no += 1
+            if para is None or para is not last_para:
+                line_no += 1
+            last_block_key, last_para = block_key, para
+
+            pieces.append(Piece(key[0], key[1], text, block_no, line_no, is_line))
+        seen_keys |= keys_this_container
+
+    if not pieces:
         raise ValueError("passage page contained no verses")
+    return canonical, pieces
 
-    return canonical, [(ch, v, " ".join(parts)) for (ch, v), parts in verses.items()]
+
+def verses_from_pieces(pieces: list[Piece]) -> list[tuple[int, int, str]]:
+    """Pieces -> [(chapter, verse, text)] in reading order (for slides)."""
+    verses: dict[tuple[int, int], list[str]] = {}
+    for p in pieces:
+        verses.setdefault((p.ch, p.v), []).append(p.text)
+    return [(ch, v, " ".join(parts)) for (ch, v), parts in verses.items()]
 
 
 # --------------------------------------------------------------------------- #
 # Slide building
 # --------------------------------------------------------------------------- #
-def split_text(text, limit, level=0):
-    """Split text into pieces <= limit chars, preferring natural break points."""
-    if len(text) <= limit or level >= len(SPLITTERS):
-        return [text]
-    parts = re.split(SPLITTERS[level], text)
-    if len(parts) == 1:
-        return split_text(text, limit, level + 1)
-    out, cur = [], ""
-    for part in parts:
-        for piece in split_text(part, limit, level + 1):
-            candidate = f"{cur} {piece}" if cur else piece
-            if len(candidate) <= limit:
-                cur = candidate
-            else:
-                if cur:
-                    out.append(cur)
-                cur = piece
-    if cur:
-        out.append(cur)
-    return out
+def slide_capacity(font_size: int, max_chars: int | None) -> tuple[int, int, int]:
+    """
+    Estimate what fits in the visible box (TEXT_BOX_WIDTH x TEXT_BOX_HEIGHT) at
+    `font_size` px. Returns `(max_lines, chars_per_line, max_slide_chars)`.
+    """
+    font = max(font_size, 12)
+    max_lines = max(1, int(TEXT_BOX_HEIGHT // (font * LINE_HEIGHT_EM)))
+    chars_per_line = max(8, int(TEXT_BOX_WIDTH // (font * AVG_CHAR_WIDTH_EM)))
+    box_budget = max_lines * chars_per_line
+    limit = min(max_chars, box_budget) if max_chars and max_chars > 0 else box_budget
+    return max_lines, chars_per_line, limit
 
 
-def book_name(reference):
-    m = re.match(r"^((?:[123]\s)?[A-Za-z][A-Za-z\s]*?)\s+\d", reference)
-    return m.group(1) if m else reference
+def wrap_line_count(text: str, width: int) -> int:
+    """How many lines `text` takes with greedy word wrapping at `width` chars."""
+    words = text.split()
+    if not words:
+        return 0
+    lines, cur = 1, 0
+    for word in words:
+        n = len(word)
+        if cur == 0:
+            cur = n
+        elif cur + 1 + n <= width:
+            cur += 1 + n
+        else:
+            lines += 1
+            cur = n
+        while cur > width:  # a single over-long word is broken by the renderer
+            lines += 1
+            cur -= width
+    return lines
 
 
-def format_reference(book, verse_keys):
-    """[(3,16),(3,17),(4,1)] -> 'John 3:16\u201317; 4:1'"""
-    by_chapter = {}
-    for ch, v in sorted(set(verse_keys)):
-        by_chapter.setdefault(ch, []).append(v)
+def seg_display(seg: Seg) -> str:
     parts = []
-    for ch, vs in by_chapter.items():
-        runs, start, prev = [], vs[0], vs[0]
-        for v in vs[1:] + [None]:
-            if v is not None and v == prev + 1:
-                prev = v
-                continue
-            runs.append(str(start) if start == prev else f"{start}\u2013{prev}")
-            start = prev = v
-        parts.append(f"{ch}:{', '.join(runs)}")
-    return f"{book} " + "; ".join(parts)
+    if seg.speaker:
+        parts.append(RESPONSIVE_SHOW_PREFIXES[seg.speaker])
+    if seg.num:
+        parts.append(seg.num)
+    parts.append(seg.text)
+    return " ".join(parts)
 
 
-def build_slides(book, verses, max_chars, show_numbers, per_verse=False):
-    """Pack verses into slides. Returns [{'label': str, 'segments': [...]}]."""
-    if per_verse:
-        slides = []
-        for ch, v, text in verses:
-            num = str(v) if show_numbers else None
-            reserve = len(num) + 1 if num else 0
-            pieces = split_text(text, max(max_chars - reserve, 20))
-            for i, piece in enumerate(pieces):
-                seg = (ch, v, num if i == 0 else None, piece)
-                slides.append(
-                    {"label": format_reference(book, [(ch, v)]), "segments": [seg]}
-                )
-        return slides
+class Fitter:
+    """Decides whether a group of segments fits inside the visible text box."""
 
-    segments = []  # (chapter, verse, number_or_None, text)
-    for ch, v, text in verses:
-        num = str(v) if show_numbers else None
-        reserve = len(num) + 1 if num else 0
-        for i, piece in enumerate(split_text(text, max(max_chars - reserve, 20))):
-            segments.append((ch, v, num if i == 0 else None, piece))
+    def __init__(self, font_size: int, max_chars: int | None, per_line: bool):
+        self.max_lines, self.cpl, self.char_cap = slide_capacity(font_size, max_chars)
+        self.per_line = per_line  # every segment starts a new line
 
-    chunks, cur, size = [], [], 0
-    for seg in segments:
-        seg_len = len(seg[3]) + (len(seg[2]) + 1 if seg[2] else 0) + 1
-        if cur and size + seg_len > max_chars:
-            chunks.append(cur)
-            cur, size = [], 0
-        cur.append(seg)
-        size += seg_len
-    if cur:
-        chunks.append(cur)
+    def lines(self, segs: list[Seg]) -> int:
+        if not segs:
+            return 0
+        if self.per_line:
+            return sum(wrap_line_count(seg_display(s), self.cpl) for s in segs)
+        return wrap_line_count(" ".join(seg_display(s) for s in segs), self.cpl)
 
-    return [
-        {"label": format_reference(book, [(s[0], s[1]) for s in c]), "segments": c}
-        for c in chunks
-    ]
+    def chars(self, segs: list[Seg]) -> int:
+        return sum(len(seg_display(s)) for s in segs) + max(0, len(segs) - 1)
+
+    def fits(self, segs: list[Seg]) -> bool:
+        return self.lines(segs) <= self.max_lines and self.chars(segs) <= self.char_cap
+
+    def cost(self, segs: list[Seg]) -> float:
+        slack = self.max_lines - self.lines(segs)
+        fill = 1.0 - min(1.0, self.chars(segs) / max(self.char_cap, 1))
+        return SLIDE_PENALTY + slack * slack + 0.01 * fill
+
+
+def bisect_text(text: str) -> tuple[str, str] | None:
+    """Split `text` in two at the most natural break nearest the middle."""
+    length = len(text)
+    best = None
+    for m in re.finditer(r"\s+", text):
+        pos, end = m.start(), m.end()
+        if pos < 1 or end >= length:
+            continue
+        prev, prev2 = text[pos - 1], text[pos - 2] if pos >= 2 else ""
+        if prev in ".!?" or (prev in "\u201d\u2019\"'" and prev2 in ".!?"):
+            penalty = 0.0   # sentence end
+        elif prev in ";:":
+            penalty = 0.05
+        elif prev == ",":
+            penalty = 0.12
+        else:
+            penalty = 0.30  # plain word boundary
+        cost = abs(pos / length - 0.5) + penalty
+        if best is None or cost < best[0]:
+            best = (cost, pos, end)
+    if best is None:
+        return None
+    _, pos, end = best
+    return text[:pos], text[end:]
+
+
+def split_to_fit(seg: Seg, fitter: Fitter) -> list[Seg]:
+    """Cut a verse that is too big for one slide into balanced pieces that each fit."""
+    if fitter.fits([seg]):
+        return [seg]
+    halves = bisect_text(seg.text)
+    if halves is None:
+        return [seg]  # a single unbreakable word; nothing more can be done
+    left, right = halves
+    return split_to_fit(Seg(seg.ch, seg.v, seg.num, left, seg.speaker), fitter) + split_to_fit(
+        Seg(seg.ch, seg.v, None, right, seg.speaker), fitter
+    )
+
+
+def pack_slides(atoms: list[Seg], fitter: Fitter, per_verse: bool) -> list[list[Seg]]:
+    """
+    Distribute segments over slides in order, minimising how empty the slides
+    are (squared unused lines) so text is spread evenly rather than leaving a
+    stub on the last slide. Slides never exceed the box unless one unbreakable
+    segment is bigger than the box on its own.
+    """
+    n = len(atoms)
+    inf = float("inf")
+    best = [inf] * (n + 1)
+    prev = [0] * (n + 1)
+    best[0] = 0.0
+    for end in range(1, n + 1):
+        for start in range(end - 1, -1, -1):
+            group = atoms[start:end]
+            if per_verse and (group[0].ch, group[0].v) != (group[-1].ch, group[-1].v):
+                break
+            if start < end - 1 and not fitter.fits(group):
+                break
+            cand = best[start] + fitter.cost(group)
+            if cand < best[end]:
+                best[end], prev[end] = cand, start
+    slides, end = [], n
+    while end > 0:
+        start = prev[end]
+        slides.append(atoms[start:end])
+        end = start
+    return slides[::-1]
+
+
+def _rejoin_same_verse_fragments(segs: list[Seg]) -> list[Seg]:
+    """Re-merge neighbouring pieces of one verse that ended up on the same slide."""
+    merged: list[Seg] = []
+    for s in segs:
+        if merged and (merged[-1].ch, merged[-1].v) == (s.ch, s.v) and s.num is None \
+                and merged[-1].speaker == s.speaker:
+            last = merged[-1]
+            merged[-1] = Seg(last.ch, last.v, last.num, f"{last.text} {s.text}".strip(), last.speaker)
+        else:
+            merged.append(s)
+    return merged
+
+
+def responsive_speaker_for_index(idx: int) -> str:
+    """Alternating speaker code ('p' then 'pe') for the idx-th verse of a responsive reading."""
+    return RESPONSIVE_LEADER_CODE if idx % 2 == 0 else RESPONSIVE_PEOPLE_CODE
+
+
+def build_slides(
+    book: str,
+    verses,
+    show_numbers: bool,
+    font_size: int = DEFAULTS["font_size"],
+    max_chars: int | None = DEFAULTS["max_chars"],
+    per_verse: bool = DEFAULTS["per_verse"],
+    verse_per_line: bool = DEFAULTS["verse_per_line"],
+    responsive: bool = False,
+) -> list[dict]:
+    """
+    Build slides that stay inside the visible FreeShow text box. A verse that is
+    too big for one slide is cut into balanced pieces at natural breaks. In a
+    responsive reading each verse is its own line, spoken alternately by the
+    pastor and the people, and the speaker label is repeated on every slide.
+    Returns `[{"label": str, "segs": [Seg, ...]}, ...]`.
+    """
+    fitter = Fitter(font_size, max_chars, per_line=verse_per_line or responsive)
+    atoms: list[Seg] = []
+    for idx, (ch, v, text) in enumerate(verses):
+        seg = Seg(
+            ch,
+            v,
+            str(v) if show_numbers else None,
+            text,
+            responsive_speaker_for_index(idx) if responsive else None,
+        )
+        atoms.extend(split_to_fit(seg, fitter))
+
+    slides = []
+    for group in pack_slides(atoms, fitter, per_verse):
+        segs = _rejoin_same_verse_fragments(group)
+        slides.append(
+            {"label": format_reference(book, [(s.ch, s.v) for s in segs]), "segs": segs}
+        )
+    return slides
 
 
 # --------------------------------------------------------------------------- #
 # FreeShow output
 # --------------------------------------------------------------------------- #
-def new_id():
+def new_id() -> str:
     return uuid.uuid4().hex[:11]
 
 
-def make_lines(segments, font_size, verse_per_line):
-    num_style = f"font-size:{round(font_size * 0.55)}pt;vertical-align:super;"
-    txt_style = f"font-size:{font_size}pt;"
-    groups = [[s] for s in segments] if verse_per_line else [segments]
+def make_lines(segs: list[Seg], font_size: int, verse_per_line: bool, responsive: bool):
+    """FreeShow text lines for one slide."""
+    num_style = f"font-size:{round(font_size * 0.55)}px;vertical-align:super;"
+    txt_style = f"font-size:{font_size}px;"
+    bold_style = txt_style + "font-weight:bold;"
+
+    if responsive:
+        lines = []
+        for s in segs:
+            people = s.speaker == RESPONSIVE_PEOPLE_CODE
+            style = bold_style if people else txt_style  # people's lines are bold, as in print
+            runs = [{"value": RESPONSIVE_SHOW_PREFIXES[s.speaker] + " ", "style": style}]
+            if s.num:
+                runs.append({"value": s.num + " ", "style": num_style})
+            runs.append({"value": s.text, "style": style})
+            lines.append({"align": "text-align:left;", "text": runs})
+        return lines
+
+    groups = [[s] for s in segs] if verse_per_line else [segs]
     lines = []
     for group in groups:
         runs = []
-        for i, (_, _, num, text) in enumerate(group):
-            if num:
-                runs.append({"value": num + " ", "style": num_style})
+        for i, s in enumerate(group):
+            if s.num:
+                runs.append({"value": s.num + " ", "style": num_style})
             tail = " " if i < len(group) - 1 else ""
-            runs.append({"value": text + tail, "style": txt_style})
+            runs.append({"value": s.text + tail, "style": txt_style})
         lines.append({"align": "text-align:center;", "text": runs})
     return lines
 
 
-def build_show(name, slides, args):
+def build_show(name: str, slides, args, responsive: bool = False):
     now = int(time.time() * 1000)
     slide_defs, layout_slides = {}, []
-    ref_font_size = round(args.font_size * 0.6)
+    ref_font_size = min(round(args.font_size * 0.6), 80)  # the label box is 120 px high
+    main_box_style = (
+        f"top:{TEXT_BOX_TOP}px;left:{TEXT_BOX_LEFT}px;"
+        f"height:{TEXT_BOX_HEIGHT}px;width:{TEXT_BOX_WIDTH}px;"
+    )
 
     for s in slides:
         items = [
             {
                 "type": "text",
-                "lines": make_lines(s["segments"], args.font_size, args.verse_per_line),
-                "style": "top:70px;left:100px;height:790px;width:1720px;",
+                "lines": make_lines(s["segs"], args.font_size, args.verse_per_line, responsive),
+                "style": main_box_style,
                 "align": "align-items:center;",
             }
         ]
@@ -307,7 +625,7 @@ def build_show(name, slides, args):
                             "text": [
                                 {
                                     "value": f"{s['label']} ({VERSION})",
-                                    "style": f"font-size:{ref_font_size}pt;",
+                                    "style": f"font-size:{ref_font_size}px;",
                                 }
                             ],
                         }
@@ -341,32 +659,21 @@ def build_show(name, slides, args):
     }
 
 
-# --------------------------------------------------------------------------- #
-# Plain text output
-# --------------------------------------------------------------------------- #
-def build_text(name, slides, show_numbers, verse_per_line):
-    blocks = []
-    for s in slides:
-        pieces = []
-        for _, _, num, text in s["segments"]:
-            pieces.append(f"{num.translate(SUPERSCRIPT)} {text}" if num else text)
-        blocks.append(("\n" if verse_per_line else " ").join(pieces))
-    body = "\n\n".join(blocks)
-    return f"{name} ({VERSION})\n\n{body}\n\n{ESV_COPYRIGHT}\n"
-
-
-# --------------------------------------------------------------------------- #
-# CLI & interactive prompts
-# --------------------------------------------------------------------------- #
-def slugify(text):
+def slugify(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9-]+", "_", text).strip("_-") or "passage"
 
 
-# ---- dates ----------------------------------------------------------------
-MONTHS = {}
+# --------------------------------------------------------------------------- #
+# Input: dates, text files, TSV
+# --------------------------------------------------------------------------- #
+MONTHS: dict[str, int] = {}
 for _i, _name in enumerate(
-    ("january", "february", "march", "april", "may", "june", "july",
-     "august", "september", "october", "november", "december"), 1):
+    (
+        "january", "february", "march", "april", "may", "june", "july",
+        "august", "september", "october", "november", "december",
+    ),
+    1,
+):
     MONTHS[_name] = MONTHS[_name[:3]] = _i
 MONTHS["sept"] = 9
 
@@ -380,13 +687,7 @@ MONTH_FIRST = re.compile(r"^([A-Za-z]+)\.?[-/\s]+(\d{1,2})(?:st|nd|rd|th)?$")
 LOOKS_NUMERIC_DATE = re.compile(r"^\d{1,4}[/.-]\d{1,2}([/.-]\d{1,4})?$")
 
 
-def parse_date(line):
-    """Classify a line.
-
-    Returns ('full', 'YYYY-MM-DD'), ('partial', month, day) for dates without a
-    year (e.g. '28-Nov'), or None if the line is not a date. Raises ValueError
-    for lines that look like a date but can't be read.
-    """
+def parse_date(line: str):
     text = re.sub(r"\s+", " ", line.strip().rstrip(","))
     for fmt in DATE_FORMATS:
         try:
@@ -406,8 +707,7 @@ def parse_date(line):
     return None
 
 
-def prompt_start_year(context_label):
-    """Ask the user for a starting 4-digit year when partial dates lack one."""
+def prompt_start_year(context_label: str) -> int:
     while True:
         raw = input(
             f"No year found for {context_label}. Enter the starting year (e.g. {datetime.now().year}): "
@@ -417,57 +717,75 @@ def prompt_start_year(context_label):
         print("Please enter a valid 4-digit year (e.g. 2026).")
 
 
-def parse_reference_lines(lines, source="input", start_year=None, interactive_year=False):
-    """Parse lines into [(date_or_None, reference), ...].
+class DateTracker:
+    """Turns yearless dates (28-Nov) into full dates, rolling the year over in January."""
 
-    A date line starts a new set; following lines are its references. Dates
-    without a year start in start_year and roll over to the next year whenever
-    the dates wrap past December (e.g. 26-Dec followed by 2-Jan).
-    """
-    items, current_date, year, prev = [], None, start_year, None
+    def __init__(self, start_year: int | None, source: str, interactive: bool):
+        self.year, self.prev = start_year, None
+        self.source, self.interactive = source, interactive
+
+    def resolve(self, parsed, raw: str) -> str:
+        if parsed[0] == "full":
+            date = parsed[1]
+            y, m, d = map(int, date.split("-"))
+            self.year, self.prev = y, (m, d)
+            return date
+        _, month, day = parsed
+        if self.year is None:
+            if self.interactive and sys.stdin.isatty():
+                self.year = prompt_start_year(f"{self.source} (date {raw!r})")
+            else:
+                raise ValueError(
+                    f"date {raw!r} has no year (use --year, or put the year in the file name)"
+                )
+        if self.prev is not None and (month, day) < self.prev:
+            self.year += 1
+        self.prev = (month, day)
+        return datetime(self.year, month, day).strftime("%Y-%m-%d")
+
+
+def parse_reference_lines(
+    lines,
+    source: str = "input",
+    start_year: int | None = None,
+    interactive_year: bool = False,
+) -> list[RefItem]:
+    items: list[RefItem] = []
+    current_date = None
+    dates = DateTracker(start_year, source, interactive_year)
     for n, raw in enumerate(lines, 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         try:
             parsed = parse_date(line)
-            if parsed and parsed[0] == "full":
-                current_date = parsed[1]
-                year, month, day = map(int, current_date.split("-"))
-                prev = (month, day)
-            elif parsed:
-                _, month, day = parsed
-                if year is None:
-                    if interactive_year and sys.stdin.isatty():
-                        year = prompt_start_year(f"{source} (date {line!r})")
-                    else:
-                        raise ValueError(
-                            f"date {line!r} has no year (use --year, or put the year in the file name)"
-                        )
-                if prev is not None and (month, day) < prev:
-                    year += 1
-                prev = (month, day)
-                current_date = datetime(year, month, day).strftime("%Y-%m-%d")
+            if parsed:
+                current_date = dates.resolve(parsed, line)
         except ValueError as exc:
             raise ValueError(f"{source}, line {n}: {exc}") from None
         if not parsed:
-            items.append((current_date, line))
+            items.append(RefItem(current_date, line))
     return items
 
 
-def is_tsv_content(path, text):
-    """Return True if the file is a TSV reading schedule."""
+def is_tsv_content(path: str, text: str) -> bool:
     if Path(path).suffix.lower() == ".tsv":
         return True
-    first_line = next((ln for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")), "")
+    first_line = next(
+        (ln for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")), ""
+    )
     if "\t" not in first_line:
         return False
     headers = {h.strip().lower() for h in first_line.split("\t")}
     return "date" in headers and any(col in headers for col in READING_COLUMNS)
 
 
-def parse_reference_tsv(text, source="input", start_year=None, interactive_year=False):
-    """Parse a TSV schedule into [(iso_date_or_None, reference), ...]."""
+def parse_reference_tsv(
+    text: str,
+    source: str = "input",
+    start_year: int | None = None,
+    interactive_year: bool = False,
+) -> list[RefItem]:
     non_comment_lines = [
         ln for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")
     ]
@@ -478,338 +796,247 @@ def parse_reference_tsv(text, source="input", start_year=None, interactive_year=
     if not reader.fieldnames:
         raise ValueError(f"{source}: missing TSV header row")
 
-    normalized_fields = {(fn or "").strip().lower(): fn for fn in reader.fieldnames}
-    if "date" not in normalized_fields:
+    normalized = {(fn or "").strip().lower(): fn for fn in reader.fieldnames}
+    if "date" not in normalized:
         raise ValueError(f"{source}: TSV file must include a 'date' column")
 
-    available_reading_cols = [
-        normalized_fields[col] for col in READING_COLUMNS if col in normalized_fields
+    # reading columns, in the order they appear in the file
+    reading_cols = [
+        fn
+        for fn in reader.fieldnames
+        if (fn or "").strip().lower() in READING_COLUMNS
     ]
-    if not available_reading_cols:
+    if not reading_cols:
         raise ValueError(
             f"{source}: TSV file must include at least one reading column "
             f"({', '.join(READING_COLUMNS)})"
         )
 
-    items, year, prev = [], start_year, None
+    items: list[RefItem] = []
+    dates = DateTracker(start_year, source, interactive_year)
     for row_num, row in enumerate(reader, 2):
-        raw_date = (row.get(normalized_fields["date"]) or "").strip()
+        raw_date = (row.get(normalized["date"]) or "").strip()
         row_date = None
         if raw_date:
             try:
                 parsed = parse_date(raw_date)
                 if parsed is None:
                     raise ValueError(f"unrecognized date: {raw_date!r}")
-                if parsed[0] == "full":
-                    row_date = parsed[1]
-                    y, m, d = map(int, row_date.split("-"))
-                    year, prev = y, (m, d)
-                else:
-                    _, m, d = parsed
-                    if year is None:
-                        if interactive_year and sys.stdin.isatty():
-                            year = prompt_start_year(f"{source} (date {raw_date!r})")
-                        else:
-                            raise ValueError(
-                                f"date {raw_date!r} has no year (use --year, or put the year in the file name)"
-                            )
-                    if prev is not None and (m, d) < prev:
-                        year += 1
-                    prev = (m, d)
-                    row_date = datetime(year, m, d).strftime("%Y-%m-%d")
+                row_date = dates.resolve(parsed, raw_date)
             except ValueError as exc:
                 raise ValueError(f"{source}, row {row_num}: {exc}") from None
 
-        for col_name in available_reading_cols:
+        for col_name in reading_cols:
             cell = (row.get(col_name) or "").strip()
             if not cell:
                 continue
+            if row_date is None:
+                warn(f"{source}, row {row_num}: no date; its readings go to 'undated'")
             for part in re.split(r"\s*/\s*", cell):
                 ref = part.strip()
                 if ref:
-                    items.append((row_date, ref))
-
+                    items.append(RefItem(row_date, ref))
     return items
 
 
-def prompt_user_setup(args):
-    """Walk the user through required and optional inputs interactively."""
-    print("\n=== FreeShow Bible Slide Setup ===")
-
-    # 1. Slide granularity: passage chunks vs. individual verses
-    if not args.per_verse:
-        choice = input(
-            "Slide mode: [1] Passage slides (default) or [2] Individual verse per slide? [1/2]: "
-        ).strip()
-        if choice == "2":
-            args.per_verse = True
-            if args.max_chars == 180:
-                args.max_chars = 10000
-
-    # 2. References source: file or direct entry
-    if not args.file and not args.references:
-        src_choice = input(
-            "Reference source: [1] Type references now or [2] Load from a TSV/text file? [1/2]: "
-        ).strip()
-        if src_choice == "2":
-            while True:
-                file_path = input("Enter path to TSV or text file: ").strip().strip('"').strip("'")
-                if file_path and Path(file_path).is_file():
-                    args.file = file_path
-                    break
-                print("File not found. Please enter a valid file path.")
-        else:
-            date_input = input(
-                "Optional service/set date (e.g. 2026-12-13 or 13-Dec, or press Enter for undated): "
-            ).strip()
-            active_date = None
-            if date_input:
-                parsed_d = parse_date(date_input)
-                if parsed_d is None:
-                    raise ValueError(f"Could not parse date {date_input!r} (try YYYY-MM-DD or 13-Dec).")
-                if parsed_d[0] == "full":
-                    active_date = parsed_d[1]
-                else:
-                    _, month, day = parsed_d
-                    yr = args.year or prompt_start_year(f"date {date_input!r}")
-                    active_date = datetime(yr, month, day).strftime("%Y-%m-%d")
-
-            print("Enter Bible references one per line (blank line when finished):")
-            entered = []
-            while True:
-                ref_line = input("  Reference: ").strip()
-                if not ref_line:
-                    break
-                entered.append((active_date, ref_line))
-            args._prompted_items = entered
-
-    # 3. Output folder & font size confirmation
-    out_input = input(f"Output folder [{args.out}]: ").strip().strip('"').strip("'")
-    if out_input:
-        args.out = out_input
-
-    fs_input = input(f"Font size in pt [{args.font_size}]: ").strip()
-    if fs_input:
-        if not fs_input.isdigit() or int(fs_input) <= 0:
-            raise ValueError("Font size must be a positive integer.")
-        args.font_size = int(fs_input)
-
-    print("==================================\n")
-
-
-# ---- reference cleanup (lectionary notation) -------------------------------
-BOOK_REST = re.compile(r"^((?:[1-3]\s)?[A-Za-z][A-Za-z\s]*?)\s+(\d.*)$")
-PAREN = re.compile(r"\(([^)]*)\)")
-TOKEN_FIRST = re.compile(r"^(\d+):(\d+)(?:-(\d+))?$")
-TOKEN_NEXT = re.compile(r"^(\d+)(?:-(\d+))?$")
-
-
-def _antiphon_start(book, rest, groups):
-    """Start index of a psalm's trailing refrain marker like '(6)', else None.
-
-    Psalm refrains are not part of the reading. A single trailing group that
-    continues straight on from the base range, e.g. 'Psalm 66:1-7 (8-9)', is
-    optional verses instead.
-    """
-    if book.lower() not in ("psalm", "psalms") or not groups:
-        return None
-    last = groups[-1]
-    if rest[last.end():].strip():
-        return None
-    prefix = rest[:last.start()]
-    if len(groups) > 1 or ":" not in prefix:
-        return last.start()
-    first = re.match(r"\d+", last.group(1).strip())
-    if first and int(first.group()) == int(re.findall(r"\d+", prefix)[-1]) + 1:
-        return None
-    return last.start()
-
-
-def _merge_ranges(tokens):
-    """['3:1-14', '15-20'] -> '3:1-20'; None unless simple same-chapter ranges."""
-    m = TOKEN_FIRST.match(tokens[0])
-    if not m:
-        return None
-    chapter = m.group(1)
-    ranges = [(int(m.group(2)), int(m.group(3) or m.group(2)))]
-    for tok in tokens[1:]:
-        m = TOKEN_NEXT.match(tok)
-        if not m:
-            return None
-        ranges.append((int(m.group(1)), int(m.group(2) or m.group(1))))
-    merged = [ranges[0]]
-    for start, end in ranges[1:]:
-        if start <= merged[-1][1] + 1:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-        else:
-            merged.append((start, end))
-    return chapter + ":" + ", ".join(
-        str(a) if a == b else f"{a}-{b}" for a, b in merged
-    )
-
-
-def clean_reference(ref, include_optional=False):
-    """Turn lectionary notation into a reference BibleGateway understands.
-
-    * "(6)" after a psalm            -> dropped (refrain verse)
-    * "(15-20)", "(1-14) 15-20"      -> optional verses: dropped, or kept as
-                                        plain verses when include_optional
-    * "31b", "10a"                   -> "31", "10" (BibleGateway has no half verses)
-    * "1-3a, 11-15", "12:1-6 12-20"  -> "1-3, 11-15", "12:1-6, 12-20"
-    * "18:1-5 19:9-18"               -> "18:1-5; 19:9-18"
-    * trailing ":" (e.g. "Philemon 1-21:") removed
-    """
-    ref = re.sub(r"\s+", " ", ref).strip()
-    m = BOOK_REST.match(ref)
-    if not m:
-        return ref
-    book, rest = m.groups()
-
-    antiphon = _antiphon_start(book, rest, list(PAREN.finditer(rest)))
-
-    def repl(mo):
-        if mo.start() == antiphon or not include_optional:
-            return " "
-        return f" {mo.group(1)} "
-
-    rest = PAREN.sub(repl, rest)
-    rest = re.sub(r"(?<=\d)[a-d](?![A-Za-z])", "", rest)   # 31b -> 31
-    rest = re.sub(r"\s*-+\s*", "-", rest)                   # 5:20 - 6:10 or 52:13--53:12 -> 5:20-6:10
-    rest = re.sub(r"(\d+):\s+(?=\d+:)", "", rest)           # dangling "18: " before "19:9"
-    rest = re.sub(r":\s+", ":", rest)                        # "2: 15-20" -> "2:15-20"
-    tokens = [t for t in re.split(r"[,;\s]+", rest.strip(" :;,")) if t]
-    if not tokens:
-        return book
-
-    groups = []
-    for tok in tokens:
-        if ":" in tok or not groups:
-            groups.append([tok])
-        else:
-            groups[-1].append(tok)
-    parts = [_merge_ranges(g) or ", ".join(g) for g in groups]
-    return f"{book} " + "; ".join(parts)
-
-
-def infer_year(path):
+def infer_year(path: str) -> int | None:
     m = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", Path(path).stem)
     return int(m.group(1)) if m else None
 
 
-def collect_references(args):
-    items = list(getattr(args, "_prompted_items", []))
-    items += [(None, ref) for ref in args.references]
+# --------------------------------------------------------------------------- #
+# Main
+# --------------------------------------------------------------------------- #
+def prompt_service_date(year: int | None) -> str | None:
+    """Ask for the service date; blank means undated."""
+    while True:
+        raw = input("Service date (e.g. 2026-12-13 or 13-Dec) [undated]: ").strip()
+        if not raw:
+            print("  -> undated")
+            return None
+        try:
+            parsed = parse_date(raw)
+            if parsed is None:
+                raise ValueError(f"could not parse date {raw!r} (try YYYY-MM-DD or 13-Dec)")
+            if parsed[0] == "full":
+                return parsed[1]
+            _, month, day = parsed
+            yr = year or prompt_start_year(f"date {raw!r}")
+            return datetime(yr, month, day).strftime("%Y-%m-%d")
+        except ValueError as exc:
+            print(f"Invalid date: {exc}")
+
+
+def collect_references(args) -> list[RefItem]:
+    items = [RefItem(None, ref) for ref in args.references]
     start_year = args.year
+
     if args.file:
         if start_year is None:
             start_year = infer_year(args.file)
             if start_year:
-                print(f"Using {start_year} as the year of the first date (from the file name; override with --year).")
-        text = Path(args.file).read_text(encoding="utf-8-sig")
-        before = len(items)
+                print(f"Using {start_year} as the year of the first date (override with --year).")
+        text = Path(args.file).expanduser().read_text(encoding="utf-8-sig")
         if is_tsv_content(args.file, text):
-            items += parse_reference_tsv(
-                text, args.file, start_year, interactive_year=True
-            )
+            items += parse_reference_tsv(text, args.file, start_year, interactive_year=True)
         else:
             items += parse_reference_lines(
                 text.splitlines(), args.file, start_year, interactive_year=True
             )
-        print(f"Read {len(items) - before} references from {args.file}")
-        print(f"First date: {items[0][0] if items else 'none'} First reference: {items[0][1] if items else 'none'}")
-        print(f"Last date: {items[-1][0] if items else 'none'} Last reference: {items[-1][1] if items else 'none'}")
-    if not items and not sys.stdin.isatty():
-        stdin_text = sys.stdin.read()
-        if is_tsv_content("stdin", stdin_text):
-            items += parse_reference_tsv(stdin_text, "stdin", start_year)
+    elif not items and not sys.stdin.isatty():
+        text = sys.stdin.read()
+        if is_tsv_content("stdin", text):
+            items += parse_reference_tsv(text, "stdin", start_year)
         else:
-            items += parse_reference_lines(stdin_text.splitlines(), "stdin", start_year)
+            items += parse_reference_lines(text.splitlines(), "stdin", start_year)
+    elif not items:
+        service_date = prompt_service_date(start_year)
+        print("Enter each reference (blank line when done).")
+        typed = []
+        while line := input("  Reference: ").strip():
+            typed.append(line)
+        # Lead with the service date so a later "3-Jan" rolls over to the next year
+        lines = ([service_date] if service_date else []) + typed
+        items += parse_reference_lines(lines, "prompt", start_year, interactive_year=True)
     return items
 
 
-def main():
-    p = argparse.ArgumentParser(description="Bible references -> FreeShow shows + text files (ESV via BibleGateway)")
+def is_responsive_show(path: Path) -> bool | None:
+    """Reading mode of an existing show, or None if it can't be read."""
+    try:
+        show = json.loads(path.read_text(encoding="utf-8"))
+        first = next(iter(show["slides"].values()))
+        value = first["items"][0]["lines"][0]["text"][0]["value"]
+    except (OSError, ValueError, LookupError, StopIteration):
+        return None
+    return value.strip() in RESPONSIVE_SHOW_PREFIXES.values()
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Bible references -> FreeShow shows (ESV via BibleGateway)"
+    )
     p.add_argument("references", nargs="*", help='e.g. "John 3:16-18" "Psalm 23"')
-    p.add_argument("-f", "--file", help="TSV schedule file or text file with dates and Bible references (# for comments)")
-    p.add_argument("-o", "--out", default="output", help="output folder (default: ./output)")
-    p.add_argument("--max-chars", type=int, default=180, help="approx. max characters per slide (default 180)")
-    p.add_argument("--font-size", type=int, default=120, help="slide font size in pt (default 120)")
-    p.add_argument("--per-verse", action="store_true", help="create an individual slide for each verse")
-    p.add_argument("--verse-numbers", action="store_true", help="include verse numbers (omitted by default)")
-    p.add_argument("--verse-per-line", action="store_true", help="put each verse on its own line")
-    p.add_argument("--no-ref-line", action="store_true", help="omit the reference label on each slide")
-    p.add_argument("--delay", type=float, default=2.0, help="seconds to wait between requests (default 2)")
-    p.add_argument("--year", type=int, help="year of the FIRST date in the file, for dates like 28-Nov "
-                   "(default: taken from the file name, e.g. yaag_2027.tsv)")
-    p.add_argument("--include-optional", action="store_true",
-                   help="include optional verses written in parentheses, e.g. Luke 3:1-14 (15-20)")
-    p.add_argument("--overwrite", action="store_true",
-                   help="regenerate files that already exist (default: skip them, so a re-run resumes)")
+    p.add_argument("-f", "--file", help="TSV schedule or text file (# for comments)")
+    p.add_argument("-o", "--out", default=str(DEFAULTS["output_dir"]),
+                   help="output root folder (default: %(default)s)")
+    p.add_argument(
+        "--responsive", action="store_true", default=DEFAULTS["responsive"],
+        help="format every reading as an alternating Pastor/People responsive reading",
+    )
+    p.add_argument(
+        "--font-size", type=int, default=DEFAULTS["font_size"],
+        help=f"slide font size in px (default: {DEFAULTS['font_size']})",
+    )
+    p.add_argument(
+        "--max-chars", type=int, default=DEFAULTS["max_chars"],
+        help="optional max character cap per slide (default: auto-fit to visible box)",
+    )
+    p.add_argument(
+        "--per-verse", action="store_true", default=DEFAULTS["per_verse"],
+        help="create an individual slide for each verse",
+    )
+    p.add_argument(
+        "--verse-numbers", action="store_true", default=DEFAULTS["verse_numbers"],
+        help="include verse numbers (omitted by default)",
+    )
+    p.add_argument(
+        "--verse-per-line", action="store_true", default=DEFAULTS["verse_per_line"],
+        help="put each verse on its own line",
+    )
+    p.add_argument(
+        "--no-ref-line", action="store_true", default=DEFAULTS["no_ref_line"],
+        help="omit the reference label on each slide",
+    )
+    p.add_argument(
+        "--year", type=int, default=DEFAULTS["year"],
+        help="year of the FIRST date in the file, for dates like 28-Nov (default: taken from file name)",
+    )
+    p.add_argument(
+        "--include-optional", action="store_true", default=DEFAULTS["include_optional"],
+        help="include optional verses written in parentheses, e.g. Luke 3:1-14 (15-20)",
+    )
+    p.add_argument(
+        "--delay", type=float, default=DEFAULTS["delay"],
+        help=f"seconds to wait between requests (default: {DEFAULTS['delay']})",
+    )
+    p.add_argument(
+        "--overwrite", action="store_true", default=DEFAULTS["overwrite"],
+        help="regenerate existing .show files (default: skip them to resume)",
+    )
+    return p
+
+
+def main() -> None:
+    p = build_arg_parser()
     args = p.parse_args()
+    if args.font_size <= 0:
+        p.error("--font-size must be a positive number")
 
     try:
-        if sys.stdin.isatty() and not args.file and not args.references:
-            prompt_user_setup(args)
         items = collect_references(args)
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled.", file=sys.stderr)
+        sys.exit(130)
     except (ValueError, OSError) as exc:
         p.error(str(exc))
     if not items:
         p.error("no references given")
 
-    out = Path(args.out)
-    show_dir, text_dir = out / "freeshow", out / "text"
-    show_dir.mkdir(parents=True, exist_ok=True)
-    text_dir.mkdir(parents=True, exist_ok=True)
-
+    out = Path(args.out).expanduser()
     session = requests.Session()
     session.headers.update({"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"})
 
-    failures, used_stems, seq, fetched = [], set(), {}, False
-    for date, raw_ref in items:
-        ref = clean_reference(raw_ref, args.include_optional)
-        label = f"{date} {ref}" if date else ref
-        if ref != raw_ref:
-            label += f"   [from: {raw_ref}]"
+    failures: list[str] = []
+    used_stems: set[str] = set()
+    seq_counts: dict[str | None, int] = {}
+    fetched = False
 
-        # Date, then the reading's position within that date (keeps service order), then the reference.
-        seq[date] = seq.get(date, 0) + 1
-        stem = "_".join([date, f"{seq[date]:02d}", slugify(ref)] if date else [slugify(ref)])
+    for item in items:
+        date = item.date
+        ref = clean_reference(item.ref, args.include_optional)
+        label = f"{date} {ref}" if date else ref
+        group_dir = out / (date or "undated")
+
+        seq_counts[date] = seq_counts.get(date, 0) + 1
+        stem = "_".join([date, f"{seq_counts[date]:02d}", slugify(ref)] if date else [slugify(ref)])
         base, n = stem, 2
-        while stem in used_stems:  # same passage listed twice
+        while stem in used_stems:
             stem, n = f"{base}_{n}", n + 1
         used_stems.add(stem)
+        show_path = group_dir / f"{stem}.show"
 
-        show_path, text_path = show_dir / f"{stem}.show", text_dir / f"{stem}.txt"
-        if show_path.exists() and text_path.exists() and not args.overwrite:
+        # Resume: keep existing shows unless they were made in the other reading mode
+        if (not args.overwrite and show_path.exists()
+                and is_responsive_show(show_path) == args.responsive):
             print(f"- {label}: already exists, skipped")
             continue
 
         if fetched:
             time.sleep(args.delay)
         fetched = True
+
         try:
-            canonical, verses = fetch_passage(session, ref)
-            # Use our own cleaned text for multi-range references; BibleGateway's
-            # display form for those can be awkward.
-            shown_ref = ref if re.search(r"[,;]", ref) else canonical
+            canonical, pieces = fetch_passage(session, ref)
+            shown_ref = display_ref(ref if re.search(r"[,;]", ref) else canonical)
+            title = f"{date} {shown_ref}" if date else shown_ref
+            verses = verses_from_pieces(pieces)
             slides = build_slides(
                 book_name(shown_ref),
                 verses,
-                args.max_chars,
                 args.verse_numbers,
+                font_size=args.font_size,
+                max_chars=args.max_chars,
                 per_verse=args.per_verse,
+                verse_per_line=args.verse_per_line,
+                responsive=args.responsive,
             )
-            title = f"{date} {shown_ref}" if date else shown_ref
-
-            show = build_show(title, slides, args)
+            show = build_show(title, slides, args, responsive=args.responsive)
+            group_dir.mkdir(parents=True, exist_ok=True)
             with open(show_path, "w", encoding="utf-8") as fh:
                 json.dump(show, fh, ensure_ascii=False, indent=2)
-
-            text = build_text(title, slides, args.verse_numbers, args.verse_per_line)
-            text_path.write_text(text, encoding="utf-8")
-
-            print(f"\u2713 {label}: {len(verses)} verses -> {len(slides)} slides ({stem})")
-        except Exception as exc:  # keep going if one reference fails
+            print(f"\u2713 {label}: {len(verses)} verses -> {len(slides)} slides ({show_path})")
+        except Exception as exc:
             failures.append(label)
             print(f"\u2717 {label}: {exc}", file=sys.stderr)
 
