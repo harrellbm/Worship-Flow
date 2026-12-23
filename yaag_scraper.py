@@ -23,6 +23,34 @@ from bs4 import BeautifulSoup
 
 BASE_URL = "https://yaag.org/"
 
+# ---------------------------------------------------------------------------
+# SERVICE RULES - edit this section to change how services are planned
+# Sunday numbers mean "Nth Sunday of the calendar month" (1-5).
+# ---------------------------------------------------------------------------
+
+# "setting" column: label -> Sundays it applies to. When several match, they are
+# joined with " / " in the order listed here.
+SETTING_RULES = {
+    "Communion": {1},
+    "Baptismal Remembrance": {2},
+    "Praise Service": {3},
+    "Non-Communion": {4, 5},
+}
+
+# "children's message" column
+PASTOR_LABEL = "Pastor"
+LAY_LABEL = "Lay Led"
+PASTOR_SUNDAYS = {1, 3, 5}
+
+# Special services are always Pastor led. Every non-Sunday service counts as
+# special; list any that can also fall on a Sunday here (lowercase, matched
+# against any part of the service name).
+SPECIAL_SERVICES = [
+    "easter sunrise",
+    "christmas eve",
+    "christmas day",
+]
+
 # Column order on the site's table:
 # 0 SEASON | 1 DATE | 2 SUNDAY/FESTIVAL | 3 PSALM | 4 1st READING | 5 2nd READING | 6 GOSPEL
 SEASON_COL = 0
@@ -39,10 +67,18 @@ COLUMNS = [
     "season",
     "color",
     "service",
+    "setting",
     "psalm",
     "old testament reading",
     "new testament reading",
     "gospel",
+    "collect",
+    "children's message",
+    "opening hymn",
+    "praise hymn",
+    "distribution hymns",
+    "sermon hymn",    
+    "closing hymn",
 ]
 
 MONTH_TO_NUM = {
@@ -472,7 +508,30 @@ def parse_readings(html: str, church_year: int) -> list[dict[str, str]]:
             }
         )
 
-    return insert_placeholder_rows(rows)
+    return apply_service_rules(insert_placeholder_rows(rows))
+
+
+def apply_service_rules(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Fill the 'setting' and "children's message" columns using SERVICE RULES."""
+    for row in rows:
+        d = parse_mm_dd_yyyy(row["date"])
+        if d is None:
+            continue  # unrecognized date: leave blank for manual entry
+
+        is_sunday = d.weekday() == 6
+        sunday_num = (d.day - 1) // 7 + 1
+        service = row["service"].lower()
+        is_special = not is_sunday or any(name in service for name in SPECIAL_SERVICES)
+
+        row["setting"] = " / ".join(
+            label
+            for label, sundays in SETTING_RULES.items()
+            if is_sunday and sunday_num in sundays
+        )
+        row["children's message"] = (
+            PASTOR_LABEL if is_special or sunday_num in PASTOR_SUNDAYS else LAY_LABEL
+        )
+    return rows
 
 
 def write_tsv(rows: list[dict[str, str]], path: str) -> None:
