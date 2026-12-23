@@ -45,22 +45,21 @@ PREAMBLE = r'''#import "worshipPlanning.typ": *
 #let displayGospel = true
 #let displayEnd = true
 
-= Worship Planning Notes
-- Communion is celebrated on 1st and 3rd Sundays of the month.
-- Baptismal Remembrance is on every Second Sunday of the month.
-- Praise service is on every Third Sunday of the month.
-- Responsive Psalm Readings on 4th and 5th Sundays.
-- Children's message is led by Pastor on 1st, 3rd, and 5th Sundays and all other special services. Lay Led the rest of the Sundays.
-- Non-communion Sundays will have a responsive reading of the appointed Psalm. Communion Sundays will not.
+// Date, bold service name, then the readings indented on the next line.
+// Used instead of the library's scripture(), which only bolds certain words.
+#let readings(date, name, ..passages) = if displayScrip {
+  block({
+    date
+    h(0.6em)
+    strong(name)
+    if passages.pos().len() > 0 {
+      linebreak()
+      h(8%)
+      passages.pos().join(h(0.6em))
+    }
+  })
+}
 
-= People to Plan with
-- Anne in Office; does bulletins
-- Dennis & Diana as those who alternate month-to-month for data-entry for live stream/recording;
-- Mark for coordinating Children's Messages on 2nd and 4th Sundays;
-- Erika, our musician;
-- Jane our song-helper for 3rd-Sunday Praise;
-- Pastor Harold too, as he's in the mix more than normal in October
-#pagebreak()
 '''
 
 
@@ -115,9 +114,9 @@ def service_block(row, heading):
     if extra:
         note += f", {extra}"
 
-    readings = [name, row["old testament reading"],
+    passages = [row["old testament reading"],
                 row["new testament reading"], row["gospel"]]
-    scripture = f"{date.day}-{date:%b}  " + " \t".join(markup(r) for r in readings if r)
+    args = [f"{date.day}-{date:%b}", name] + [r for r in passages if r]
 
     out = ["// ------------------------------ Start Next Service --------------------------------"]
     if heading:
@@ -126,17 +125,14 @@ def service_block(row, heading):
         f'#setting(date: {string(f"{date.day} {date:%B}")}, color: {string(row["color"])}, '
         f'setting: {string(setting)}, communion: {string(communion)}, display: displaySet,',
         f"  notes: {string(note)})",
-        "#scripture(display: displayScrip)[",
-        scripture,
-        "]",
+        f"#readings({', '.join(string(a) for a in args)})",
         "",
     ]
 
     if midweek:
-        out += ["Service Focus:", "", "#end()", ""]
+        out += ["#end()", ""]
         return "\n".join(out)
 
-    out += ["== Sermon Theme", "", ""]
     if row["responsive psalm"]:
         out += ["== Responsive Psalm Reading", markup(row["responsive psalm"]), ""]
     out += ["== Collect", markup(row["collect"]), ""]

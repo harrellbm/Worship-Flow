@@ -1260,9 +1260,9 @@
     }
 
     v(-4.7em)
-    align(start, pad(left: -7%, text(size: 20pt, baseline: 2.363em)[#sym.harpoon.lb]))
-    align(end, pad(right: -7%, text(size: 20pt, baseline: 1.144em)[#sym.harpoon]))
-    line(stroke: 1.1pt, start: (-5%, 0pt), length: 110%)
+    align(start, pad(left: -7%, text(size: 2em, baseline: 2.0em)[#sym.maltese]))
+    align(end, pad(right: -7%, text(size: 2em, baseline: 0.8em)[#sym.maltese]))
+    line(stroke: 1.1pt, start: (-2.5%, 0pt), length: 105%)
     v(-1.15em)
     rect(width: 100%, inset: 0.7em, fill: fill, radius: (bottom: 20%), stroke: 0.5pt)[
       #text(fill: letters, weight: "bold")[
